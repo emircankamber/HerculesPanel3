@@ -1,72 +1,77 @@
 """
-SellerSprite MCP client — Claude'suz, doğrudan backend'den bağlanır.
+SellerSprite MCP client (v2) — Claude'suz, doğrudan backend'den bağlanır.
 
-Bağlantı testinde (Claude Desktop üzerinden) doğrulanmış gerçek tool adları
-ve davranışlar burada sabittir. Yeni bir tool eklerken önce Claude'da
-tool_search ile test edip gerçek parametre/çıktı şemasını doğrula, sonra
-buraya ekle — tahmin yürütme.
-
-KRİTİK BULGU: returnFields parametresi güvenilir değil (null döndürüyor).
-Bu yüzden hiçbir çağrıda returnFields KULLANMIYORUZ — tam objeyi çekip
-Python tarafında filtreliyoruz.
+v1 (https://mcp.sellersprite.com/mcp?secret-key=…) 2026-12-08'de kapandı. v2:
+- Adres: SELLERSPRITE_MCP_URL (varsayılan https://mcp.sellersprite.com/v2/mcp), anahtar URL'de DEĞİL
+  `secret-key` HTTP başlığında (SELLERSPRITE_SECRET_KEY).
+- Araç adları `tools/list`'ten alındı (2026-11-28, 31 araç): ALT ÇİZGİLİ (asin_list, keyword_related_list …);
+  noktalı olan yalnızca `external.call`. Göç rehberindeki "keyword.related_list" yazımı sunucudaki ad DEĞİL.
+- TÜM araçlar düz parametre alır ({"request": …} sarmalı YOK). Yanıt `structuredContent` olarak gelir
+  (`billing` = {chargedUnits, remainingUnits}); hata `isError=true` + `error {code, message}` (kota düşmez).
+- `returnFields` yok; çıktı kırpma `includeFields` ile (yalnızca bazı araçlarda, aynı maliyet).
+Alan eşleştirmeleri ve v1 biçimine çeviri: `ss_v2.py`.
 """
 import os
 import re
 import json
 from contextlib import asynccontextmanager
+from urllib.parse import urlparse, parse_qs
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 
+DEFAULT_MCP_URL = "https://mcp.sellersprite.com/v2/mcp"
 
-def _get_mcp_url() -> str:
-    """
-    Env var'ı İSTEK ANINDA okur (import anında değil). Böylece key eksikse
-    tüm uygulama çökmek yerine yalnızca MCP çağıran endpoint'ler net bir
-    hata mesajıyla başarısız olur — /health, /api/thresholds gibi diğer
-    her şey çalışmaya devam eder.
 
-    ESNEKLİK (gerçek üretim hatasından öğrenildi): Kullanıcı env var'a ya
-    sadece ham secret-key'i (e5e08f9d...) ya da SellerSprite'ın kendi
-    sitesinde gösterdiği TAM URL'yi (https://mcp.sellersprite.com/mcp?
-    secret-key=e5e08f9d...) yapıştırabilir. İkincisini ham key sanıp tekrar
-    URL şablonuna sokarsak "https://...?secret-key=https://...?secret-key=..."
-    şeklinde ÇİFT/BOZUK bir URL oluşur — sunucu buna 200 dönebilir ama kimlik
-    doğrulama geçersiz kalır ve gerçek tool listesi yerine sınırlı/farklı bir
-    yanıt döner (örn. "Tool X not listed by server" hatası). Bu yüzden burada
-    değerin zaten tam URL olup olmadığını kontrol edip iki duruma göre
-    davranıyoruz.
-    """
-    key = os.environ.get("SELLERSPRITE_SECRET_KEY")
+class SellerSpriteError(RuntimeError):
+    """MCP aracı hata döndürdü (isError). `code` SellerSprite'ın hata kodu (ör. QUERY_ANCHOR_REQUIRED)."""
+    def __init__(self, tool: str, code: str | None, message: str):
+        self.tool, self.code = tool, code
+        super().__init__(f"{tool}: {message}" + (f" ({code})" if code else ""))
+
+
+def _get_secret_key() -> str:
+    """İSTEK ANINDA okunur (import anında değil — eksikse yalnızca MCP uçları hata verir, uygulama çökmez).
+    Eski kurulumda değişkene SellerSprite'ın gösterdiği TAM v1 URL'si (…/mcp?secret-key=XXX) yapıştırılmış
+    olabilir → anahtar URL'den ayıklanır."""
+    key = (os.environ.get("SELLERSPRITE_SECRET_KEY") or "").strip()
     if not key:
         raise RuntimeError(
             "SELLERSPRITE_SECRET_KEY ortam değişkeni tanımlı değil. "
             "Vercel > Settings > Environment Variables'a ekleyip yeniden deploy et "
             "(env var eklemek otomatik redeploy tetiklemez)."
         )
-    key = key.strip()
-    if key.startswith("http://") or key.startswith("https://"):
-        return key  # zaten tam URL yapıştırılmış
-    return f"https://mcp.sellersprite.com/mcp?secret-key={key}"
+    if key.startswith(("http://", "https://")):
+        qs = parse_qs(urlparse(key).query)
+        vals = qs.get("secret-key") or qs.get("secret_key") or qs.get("secretKey")
+        if not vals or not vals[0].strip():
+            raise RuntimeError("SELLERSPRITE_SECRET_KEY bir URL ama içinde secret-key yok — yalnızca anahtarı yazın.")
+        key = vals[0].strip()
+    return key
+
+
+def _get_mcp_url() -> str:
+    url = (os.environ.get("SELLERSPRITE_MCP_URL") or "").strip() or DEFAULT_MCP_URL
+    if not url.startswith("https://"):
+        raise RuntimeError("SELLERSPRITE_MCP_URL https:// ile başlamalı.")
+    return url
 
 
 @asynccontextmanager
 async def mcp_session():
-    """Her istek için kısa ömürlü bir MCP oturumu açar."""
-    async with streamablehttp_client(_get_mcp_url()) as (read, write, _):
+    """Her istek için kısa ömürlü bir MCP oturumu açar (anahtar başlıkta)."""
+    async with streamablehttp_client(_get_mcp_url(), headers={"secret-key": _get_secret_key()}) as (read, write, _):
         async with ClientSession(read, write) as session:
             await session.initialize()
             yield session
 
 
 def parse_tool_text(text: str):
-    """MCP metin bloğunu JSON'a çevirir.
+    """MCP metin bloğunu JSON'a çevirir (structuredContent yoksa yedek yol).
 
-    GERÇEK ÜRETİM HATASI (2026-11): SellerSprite her yanıtın BAŞINA bir duyuru metni eklemeye başladı
-    ("ℹ️ 服务迁移提醒：卖家精灵 MCP v1 将于 2026-12-08 下线 … https://mjjl.cn/stoQ0m{"code":"OK",…}") ve
-    yanıt kimi zaman bütünüyle JSON metni ("\"…\"") olarak geliyor. Düz json.loads ya str döndürüyordu
-    (→ "'str' object has no attribute 'get'", Trendler sayfası 500) ya da hiç çözemiyordu (analiz verisi boş).
-    Burada: JSON metniyse bir kez daha çözülür; çözülemezse metindeki İLK geçerli JSON nesnesi alınır
-    (duyuru öneki atlanır). Hiç nesne yoksa {"raw": metin}. Dönüş HER ZAMAN dict ya da list.
+    GERÇEK ÜRETİM HATASI (2026-11, v1): SellerSprite yanıtın BAŞINA bir duyuru metni ekliyordu ve yanıt kimi
+    zaman bütünüyle JSON metni ("\"…\"") olarak geliyordu. JSON metniyse bir kez daha çözülür; çözülemezse
+    metindeki İLK geçerli JSON nesnesi alınır (duyuru öneki atlanır). Hiç nesne yoksa {"raw": metin}.
+    Dönüş HER ZAMAN dict ya da list.
     """
     value = text
     for _ in range(3):   # en fazla iki kat JSON metni
@@ -90,48 +95,30 @@ def parse_tool_text(text: str):
     return value if isinstance(value, (dict, list)) else {"raw": str(value)}
 
 
-async def call_tool(tool_name: str, arguments: dict, wrap_in_request: bool = True) -> dict:
-    """
-    Tek bir SellerSprite MCP tool'unu çağırır, JSON içeriğini döndürür.
-    returnFields ASLA gönderilmez (bkz. modül docstring'i).
+def _result_payload(result) -> dict:
+    sc = getattr(result, "structuredContent", None)
+    if isinstance(sc, dict):
+        return sc
+    for block in result.content or []:
+        if hasattr(block, "text"):
+            parsed = parse_tool_text(block.text)
+            return parsed if isinstance(parsed, dict) else {"items": parsed}
+    return {}
 
-    KRİTİK: SellerSprite'ın ÇOĞU tool'u parametreleri "request" adlı bir obje
-    içine sarılı bekliyor — {"request": {...}} (product_node, keyword_miner,
-    market_*, competitor_lookup için gerçek çağrılarla doğrulandı).
 
-    AMA HEPSİ DEĞİL: keyword_research_trends'in gerçek şeması DÜZ parametre
-    bekliyor (request sarmalı YOK) — bu, Claude'un tool_search'ünde görülen
-    şemadan ve gerçek bir çağrıdan doğrulandı. Bu tool'u eskiden hep-sarma
-    varsayımıyla çağırmak isteği bozup boş sonuç döndürüyordu (panelde
-    "Search Volume Trend" grafiği hep boş kalıyordu — kök sebep buydu).
-    Bu yüzden çağıran taraf wrap_in_request=False geçebiliyor.
-    """
-    arguments = {k: v for k, v in arguments.items() if k != "returnFields"}
+async def call_tool(tool_name: str, arguments: dict) -> dict:
+    """Tek bir SellerSprite v2 aracını çağırır, yanıt sözlüğünü döner. Araç hata döndürürse SellerSpriteError.
+    None değerli parametreler gönderilmez (v2 şemaları additionalProperties=false; boş alanı sunucu varsayar)."""
+    args = {k: v for k, v in arguments.items() if v is not None}
     async with mcp_session() as session:
-        payload = {"request": arguments} if wrap_in_request else arguments
-        result = await session.call_tool(tool_name, payload)
-        for block in result.content:
-            if hasattr(block, "text"):
-                return parse_tool_text(block.text)
-        return {}
-
-
-async def call_many(calls: list[tuple[str, dict]]) -> list[dict]:
-    """
-    Birden fazla tool çağrısını sıralı çalıştırır (aynı oturum içinde,
-    bağlantı kurma maliyetini tekrarlamamak için).
-    calls: [(tool_name, arguments), ...] — arguments düz dict, "request"
-    sarmalı burada otomatik eklenir.
-    """
-    results = []
-    async with mcp_session() as session:
-        for tool_name, arguments in calls:
-            arguments = {k: v for k, v in arguments.items() if k != "returnFields"}
-            result = await session.call_tool(tool_name, {"request": arguments})
-            parsed = {}
-            for block in result.content:
-                if hasattr(block, "text"):
-                    parsed = parse_tool_text(block.text)
-                    break
-            results.append(parsed)
-    return results
+        result = await session.call_tool(tool_name, args)
+    data = _result_payload(result)
+    billing = data.get("billing") if isinstance(data, dict) else None
+    if getattr(result, "isError", False) or (isinstance(data, dict) and isinstance(data.get("error"), dict)):
+        err = data.get("error") if isinstance(data.get("error"), dict) else {}
+        msg = err.get("message") or (data.get("raw") if isinstance(data.get("raw"), str) else None) or "bilinmeyen hata"
+        print(f"[mcp] {tool_name} HATA {err.get('code')}: {msg}", flush=True)
+        raise SellerSpriteError(tool_name, err.get("code"), str(msg)[:300])
+    if isinstance(billing, dict):
+        print(f"[mcp] {tool_name} units={billing.get('chargedUnits')} remaining={billing.get('remainingUnits')}", flush=True)
+    return data

@@ -30,7 +30,7 @@ yönlenir (bkz. `vercel.json`), geri kalan her şey statik dosya olarak sunulur.
 2. [vercel.com](https://vercel.com) → **Add New → Project** → GitHub repo'nu seç.
 3. **Framework Preset:** "Other" (otomatik algılanmazsa).
 4. **Root Directory:** repo kökü (bu klasörün kendisi — alt klasöre GİRME).
-5. **Environment Variables** → `SELLERSPRITE_SECRET_KEY` = gerçek key'in.
+5. **Environment Variables** → `SELLERSPRITE_SECRET_KEY` = gerçek key'in (yalnızca anahtar; `secret-key` başlığıyla gider), `SELLERSPRITE_MCP_URL` = `https://mcp.sellersprite.com/v2/mcp` (yoksa bu varsayılan kullanılır).
 6. **Deploy.**
 7. Deploy bitince Vercel bir URL verir (örn. `https://sellersprite-panel.vercel.app`).
    Frontend zaten aynı domain'den `/api/...`'a istek attığı için (`app.js`'de

@@ -17,81 +17,62 @@ index.html/app.js  →  api/index.py (FastAPI)  →  mcp_client.py  →  SellerS
                        database.py → Postgres (Neon) / SQLite (yerel)
 ```
 
-## KRİTİK: SellerSprite MCP'nin gerçek davranışı (tahmin ETME, burada yazılı)
+## KRİTİK: SellerSprite MCP v2'nin gerçek davranışı (tahmin ETME, burada yazılı)
 
-### 1. Parametre sarmalama — tool'a göre DEĞİŞİYOR
-Çoğu tool parametreleri `{"request": {...}}` içine sarılı bekliyor:
-`product_node`, `keyword_miner`, `market_research_statistics`,
-`market_brand_concentration`, `market_price_distribution`,
-`market_listing_date_distribution`, `market_product_demand_trend`,
-`competitor_lookup`.
+**2026-11-28'de v1'den v2'ye geçildi** (v1 2026-12-08'de kapandı). Tüm v2 bilgisi gerçek `tools/list` + gerçek
+çağrılarla doğrulandı; ayrıntılı eşleşme ve alan çevirisi TEK YERDE: `api/ss_v2.py` docstring'i.
 
-**AMA `keyword_research_trends` sarmalsız (düz parametre) bekliyor.** Bunu
-hep-sarma varsayımıyla çağırmak sessizce boş sonuç döndürüyordu (uzun süre
-"Search Volume Trend grafiği boş" hatasının kök sebebiydi). `mcp_client.py`'deki
-`call_tool(..., wrap_in_request=False)` parametresi bunun için var.
-**Yeni bir tool eklerken önce gerçek bir çağrıyla şemasını doğrula, sarmalı
-olup olmadığını asla varsayma.**
+### 1. Bağlantı
+- Adres `SELLERSPRITE_MCP_URL` (yoksa `https://mcp.sellersprite.com/v2/mcp`), anahtar `SELLERSPRITE_SECRET_KEY` —
+  URL'de DEĞİL, `secret-key` HTTP başlığında (`mcp_client.mcp_session`). Değişkene eski tam v1 URL'si
+  (`…?secret-key=XXX`) yapıştırılmışsa anahtar URL'den ayıklanır.
+- **Araç adları ALT ÇİZGİLİ** (`asin_list`, `keyword_related_list` …; 31 araç). Göç rehberindeki noktalı yazım
+  ("keyword.related_list") sunucudaki ad DEĞİL — yalnızca `external.call` noktalı. Yeni araç eklerken `tools/list`'e bak.
+- TÜM v2 araçları DÜZ parametre alır (v1'deki `{"request": …}` sarmalı YOK). Yanıt `structuredContent` (dict) +
+  `billing {chargedUnits, remainingUnits}`; hata `isError` + `error {code, message}` → `SellerSpriteError` (kota düşmez).
+- `returnFields` yok; kırpma `includeFields` ile (keyword_related_list'te `topAsins/trends` yanıtı ~240 KB yapıyordu).
+- Trademark araçları v2'de YOK; panelde marka (trademark) sorgusu kullanan özellik yok (`ip_trademark_risk` elle girilen sayı).
 
-### 2. `returnFields` parametresi GÜVENİLMEZ
-`market_research_statistics` ve `competitor_lookup`'ta kullanılınca istenen
-alanları `null` döndürüyor. **Hiçbir çağrıda kullanma** — tam objeyi çek,
-Python tarafında filtrele.
+### 2. v1 → v2 (panelin kullandıkları)
+keyword_miner(keywordList) → `keyword_batch_info` · keyword_miner(keyword) → `keyword_related_list` ·
+competitor_lookup → `asin_list` · product_node → `category_search` (zayıf yedek, kategori ADINDA arar) ·
+market_research_statistics → `category_report_detail` · market_brand_concentration → `category_top_list(brand)` ·
+market_price/listing_date → `category_trend([price, shelfTime])` · market_product_demand_trend (iade) →
+`category_report_detail(LAST_24_MONTHS).summary.returnRatio` · keyword_research_trends → `keyword_trend` ·
+traffic_keyword → `keyword_asin_list` · aba_research_weekly/monthly → `keyword_aba_list` · aba_research_trend →
+`keyword_aba_trend`.
 
-### 3. `keyword` vs `keywordList` (keyword_miner) — FARKLI ŞEYLER
-- `keyword`: GENİŞ eşleşme (ilişkili kelimeleri de döner) — genişletme
-  tablosu ("Relevant Keywords") için doğru.
-- `keywordList`: TAM eşleşme (yalnızca verdiğin kelimenin kendi verisi) —
-  ana keyword'ün kendi metrikleri (PPC bloğu, ön değerlendirme) için doğru.
-  Bunu karıştırmak "geniş eşleşmeden gelen yanlış bid/CVR" hatasına yol açar.
+### 3. Panel v1 ALAN ADLARIYLA çalışır — çeviri `ss_v2.py`'de
+Panel, Excel, kontrol listesi, skorlama ve 30 günlük önbellekteki eski kayıtlar v1 adlarını kullanır (searches,
+purchases, bid, totalRevenueRatio, label+unitsRatio, avgRatings, newProductProportion, units/revenue/ratings …).
+v2 yanıtı `ss_v2` içinde bu adlara çevrilir → yeni alan kullanacaksan önce orada eşle. Önemli farklar:
+- searchVolume→searches, purchaseVolume→purchases; related_list'te `bid` yok → `ppcBid`.
+- `keyword` geniş (related_list) vs tam (batch_info) ayrımı v1'deki `keyword`/`keywordList` ile aynı mantık.
+- asin_list varyantları AYRI satır döndürür → `bestSellingVariant=true`. availableDate artık "yyyy-MM-dd" METİN
+  (v1 ms) → `ss_v2.available_ms`. monthlySales/monthlyRevenue/reviewCount → units/revenue/ratings.
+- asin_detail'in categoryId'si yalnızca kök ("appliances") → ASIN'in kategori yolu `asin_list(asins=[…]).nodeIdPath`.
+- category_* araçlarına TAM nodeIdPath ver (kısa düğüm kimliği sessizce boş döner).
+- revenueShare/salesShare 0-1; avgProfit ve returnRatio YÜZDE sayısı (64.06 = %64.06, /100 ile orana).
+- shelfTime etiketleri Çince ("3年以上") — `app.js::LAUNCH_LABEL_TR`; fiyat kovası "100以上" → "100+".
 
 ### 4. Kategori bulma: TAHMİN ETME, gerçek rakip verisini kullan
-`product_node` + metin eşleştirme (`resolve_category_node`) **yedek yöntem**
-— birden fazla makul kategori arasında yanlış seçim yapabiliyor (gerçek
-örnekler: "mini magnetic tiles" → yanlışlıkla Tools&Home seçiliyordu, olması
-gereken Toys&Games; "samsung water filter" → Appliances yerine yanlış
-Tools&Home altkategori seçiliyordu).
-
-**Birincil yöntem:** `competitor_lookup(keyword=..., matchType=3, size=10,
-order=total_units desc)` — o keyword için GERÇEKTEN satan ürünlerin KENDİ
-kategorisini kullan (`resolve_category_from_competitors`). `matchType=3`
-(tam başlık eşleşme) uzun/spesifik keyword'lerde sıfır sonuç dönebilir —
-o zaman `matchType=1` (kelime grubu) dene. İkisi de boş dönerse ancak o
-zaman `product_node` tahminine düş.
+**Birincil:** `asin_list(keyword, matchType=EXACT, size=10, total_units desc)` → satan ürünlerin en sık nodeIdPath'i
+(`resolve_category_from_competitors`); boşsa `matchType=PHRASE`; ikisi de boşsa `category_search` yedeği.
+(Hata geçmişi: metin eşleştirme "mini magnetic tiles"ı Tools&Home'a, "samsung water filter"ı yanlış altkategoriye koyuyordu.)
 
 ### 5. Top Rakipler tablosu — başlık eşleşmesiyle ÇEKME
-`matchType=3` ile rakip çekmek (kategori bulma amacıyla) ürünün orijinal
-üreticisini (örn. Samsung'un kendi filtresi) DIŞLAR çünkü başlığında arama
-kelimesi birebir geçmiyor olabilir ("SAMSUNG Genuine Filter for
-Refrigerator HAF-QIN/EXP" başlığında "water" bile yok). Top Rakipler
-tablosu için ayrı bir çağrı yap: `competitor_lookup(nodeIdPath=..., size=20,
-order=total_units desc)` — kategorinin GERÇEK en çok satanları.
+Başlık eşleşmesi orijinal üreticiyi dışlar ("SAMSUNG Genuine Filter for Refrigerator HAF-QIN/EXP" başlığında "water"
+yok). Ayrı çağrı: `asin_list(categoryId=nodeIdPath, size=20, total_units desc, bestSellingVariant)`.
 
-### 6. Alan adları — `data` genelde DOĞRUDAN liste, `.items` değil
-`product_node`, `market_brand_concentration`, `market_price_distribution`,
-`market_listing_date_distribution`, `keyword_research_trends`'in `data`
-alanı **doğrudan bir liste**. `keyword_miner`'ın `data` alanı ise
-`{"items": [...]}` şeklinde dict. `_extract_list()` yardımcı fonksiyonu
-(`index.py`) her iki durumu da kapsar — yeni bir tool eklerken önce gerçek
-yanıtı gör, varsayma.
+### 6. Trendler (keyword_aba_list) — v2'de KELİME ZORUNLU
+keyword / includeKeywords / asins olmadan `QUERY_ANCHOR_REQUIRED` (kategori ya da sayısal filtre çapa sayılmaz) →
+"İçermeli" alanı zorunlu (sunucu 422, panel uyarır; virgülle birden fazla = OR). v2 listesinde top3Brands, bid,
+w4/w12RankGrowthRate YOK (kartta "—"/"n/a"); teklif sonuçlara `keyword_batch_info`'dan eklenir (`_attach_bids`,
+"Maks. bid" filtresi en sonda, geniş havuzla).
 
-Gerçek alan adları (varsayılanlar YANLIŞ çıktı):
-- Marka payı: `totalRevenueRatio` (`share`/`percentage` DEĞİL)
-- Dağılım tabloları: `label` + `unitsRatio` (`range`/`ratio` DEĞİL)
-- Gross margin: `market_research_statistics.avgProfit` (zaten yüzde sayısı,
-  örn. `68.19` = %68.19, /100 ile orana çevrilir)
-- İade oranı: `market_product_demand_trend.data.returnRatio` (aynı şekilde
-  zaten yüzde sayısı)
-- Launch time bar etiketleri Çince geliyor (`"3年以上"` = "3+ yıl") —
-  `app.js`'deki `LAUNCH_LABEL_TR` eşlemesi bunu çeviriyor.
-
-### 6b. Yanıt metninin BAŞINDA duyuru olabilir — `mcp_client.parse_tool_text` kullan
-2026-11'de SellerSprite her yanıtın önüne Çince bir duyuru eklemeye başladı ("MCP v1 将于 2026-12-08 下线 … 迁移指南：
-https://mjjl.cn/stoQ0m{"code":"OK",…}"); metin bazen bütünüyle JSON metni olarak geliyor. Düz `json.loads` str döndürüp
-TÜM analiz (502) ve Trendler (500) uçlarını "'str' object has no attribute 'get'" ile düşürdü. `parse_tool_text` iki kat
-JSON metnini çözer, olmazsa metindeki ilk JSON nesnesini alır (duyuruyu atlar). Yeni bir yanıt ayrıştırması yazma, bunu
-kullan. **DİKKAT: duyuruya göre MCP v1 2026-12-08'de kapanıyor; v2'ye geçişte (yalnızca sunucu URL'si değişir, ama
-"script/SDK kullanıcıları v2 yanıt yapısına uyum sağlamalı") yanıt şekli gerçek çağrıyla yeniden doğrulanmalı.**
+### 6b. Yanıt metninin BAŞINDA duyuru olabilir — `mcp_client.parse_tool_text`
+v1 döneminde (2026-11) yanıtların önüne Çince duyuru eklenmişti; v2 `structuredContent` kullandığından metin
+ayrıştırması yalnızca yedek yol. Yine de yeni bir ayrıştırma yazma, `parse_tool_text` kullan.
 
 ### 7. Paket sürümleri — `requirements.txt` SABİT (==), aralık YAZMA
 `mcp==1.2.0`'da Streamable HTTP transport (`streamable_http.py`) YOK (1.8.0'dan itibaren var) — `mcp` en az 1.9.4.
@@ -122,10 +103,8 @@ gerçek bir keyword'le test et (henüz denenmedi).
   değil** — env var eksikse `os.environ["X"]` import anında çalışırsa TÜM
   uygulama (health check dahil) çöker. `mcp_client.py::_get_mcp_url()` bunu
   lazy yapıyor.
-- **Env var değeri hem ham key hem tam URL olabilir** — kullanıcı
-  `SELLERSPRITE_SECRET_KEY`'e SellerSprite'ın gösterdiği tam URL'yi
-  yapıştırabilir. `_get_mcp_url()` ikisini de algılıyor (`http` ile
-  başlıyorsa direkt kullan).
+- **Env var değeri hem ham key hem eski tam v1 URL'si olabilir** — `_get_secret_key()` URL'deki `secret-key`
+  parametresini ayıklar; anahtar her zaman `secret-key` başlığıyla gider, adres `SELLERSPRITE_MCP_URL`'den.
 - **Postgres bağlantı env adı değişken** — Neon/Vercel entegrasyonu
   `DATABASE_URL`, `POSTGRES_URL`, ya da kullanıcının seçtiği herhangi bir
   "Custom Prefix" olabilir. `db_adapter.py::_discover_database_url()` önce
@@ -250,7 +229,7 @@ yanlış tahmin edildi, sonra gerçek çağrıyla düzeltildi). İki yol var:
   Risk'inki net). Kodda `# VARSAYIM` yorumlarıyla işaretli, kalibrasyon
   gerektirir.
 - **Discovery Engine'in Keepa/Google Trends filtreleri yok** — yalnızca
-  `keyword_miner` ile tarama yapıyor, sahte fırsat eleme adımı eksik.
+  `keyword_related_list` ile tarama yapıyor, sahte fırsat eleme adımı eksik.
 - **Kar analizindeki "Güçlü Yeni Marka" proxy'si küçük örneklemli** — top 10-20
   rakibin `availableDate`'ine bakıyor, pazarın TAMAMINI taramıyor.
 
@@ -264,15 +243,17 @@ yanlış tahmin edildi, sonra gerçek çağrıyla düzeltildi). İki yol var:
 - Deploy: GitHub'a push → Vercel otomatik build eder (`vercel.json`'daki
   rewrite kuralı `/api/*`'ı `api/index.py`'a yönlendiriyor).
 - Yeni bir SellerSprite tool'u eklerken sırayla: (1) gerçek çağrıyla şemayı
-  doğrula, (2) `mcp_client.py::call_tool`'a doğru `wrap_in_request` değeriyle
+  doğrula (`tools/list` + gerçek çağrı), (2) `ss_v2.py`'ye v1 adlarına çeviriyle
   ekle, (3) stub ile uçtan uca test et, (4) gerçek deploy sonrası kullanıcıdan
   ekran görüntüsü/log iste, tahmin etme.
 
 
-## Trendler & Fırsatlar — gerçek MCP kaynağı bulundu (aba_research_weekly/monthly)
+## Trendler & Fırsatlar — gerçek MCP kaynağı (v2: keyword_aba_list; v1: aba_research_weekly/monthly)
 
-`/api/discovery/trending` endpoint'i `aba_research_weekly`/`aba_research_monthly`
-tool'larını kullanıyor — gerçek MCP çağrısıyla doğrulandı. `searchModel`
+`/api/discovery/trending` endpoint'i v2'de `keyword_aba_list(dateType=WEEK|MONTH)` kullanıyor (çapa = "İçermeli"
+kelimesi ZORUNLU, bkz. madde 6; sayfalama `page{cursor,size}`). Aşağıdaki alan notları v1 döneminden; v2'de
+`top3AsinDtoList` → `top3Asins[{clickShare, conversionShare}]`, `clickShareRate` yok (top3 clickShare toplanır),
+`top3Brands`/`bid`/`w4|w12RankGrowthRate` yok. `searchModel`
 parametresi (1-6) pazar tipini seçiyor: 1=Popüler, 2=Anormal Hareketli,
 3=Sürekli Büyüyen, **4=Hızlı Yükselen** (Stitch tasarımındaki "Breakout
 Nişler" kartının gerçek karşılığı), 5=Potansiyel, 6=Uzun Kuyruk.
@@ -316,10 +297,10 @@ birim" sanıp düzeltmeye çalışma.
   (`_split_banned_words_once`, bir kez) bilinen kategori olmayan ve `mcp_cache`'teki Trend yanıtlarında kategori olarak
   görülmemiş kayıtları kelime yasağına taşıdı. Panel formunda tür seçimi (Kategori / Kelime) var.
 
-**Periyot & kart grafiği (`aba_research_trend` — gerçek çağrıyla doğrulandı):** parametreler DÜZ (request sarmalı YOK,
-`wrap_in_request=False`; keyword, marketplace, `timeGranularity="M"`), `data` doğrudan liste
-`[{label:"yyyyMM", searches, rank, date}]`, 2022-01'den son aya (~57 ay). Her sonuç kartına `volume_history` (son 37 ay,
-`trends.parse_history`) eklenir — keyword başına +1 MCP çağrısı (`HISTORY_CONCURRENCY`=6 eşzamanlı; biri hata verirse
+**Periyot & kart grafiği (v2 `keyword_aba_trend` — gerçek çağrıyla doğrulandı):** keyword, marketplace,
+`granularity="MONTH"`, `metrics=["abaSearchVolume"]`, `dateRange` (~40 ay, ay başına sabit — verilmezse yalnızca 1 yıl);
+yanıt `series.abaSearchVolume[{date:"yyyy-MM-01", value}]` (`trends.parse_history` v1 biçimini de okur). Her sonuç kartına `volume_history` (son 37 ay,
+`trends.parse_history`) eklenir — keyword başına +1 MCP çağrısı (önbellek anahtarı araç adını içerir; v1 kayıtları karışmaz) (`HISTORY_CONCURRENCY`=6 eşzamanlı; biri hata verirse
 yalnızca o kartın grafiği boş). Periyot `granularity`: weekly | monthly (SellerSprite'ın listesi) | 3m/6m/9m/12m/36m →
 aylık listeden aday havuzu (`max(size, min(2×size, 40))`), her adayın `period_change` = son ayın hacmi ÷ N ay önceki
 ayın hacmi − 1 (`trends.period_change`; uçlardan biri yoksa None, sonda) ile sıralanıp `size`'a kesilir. Bu GERÇEK arama
@@ -786,13 +767,13 @@ yüzden backend'e hiç bağlanmamalı, sahte veri olur.
   Hem `/api/analyze` hem `/api/analyze-asin`; sonuç `pre_assessment.acos_detail` (value, count, n, keywords[{keyword,
   rank, bid, clicks, purchases, price, spend, sales, acos}], total_spend, total_sales, no_sales, skipped, keyword
   modunda `bands` = yakın (ilgililik ≥75) / orta (50–75) alt ACOS'ları — BİLGİ AMAÇLI, ön öneriye girmez).
-- **HAVUZ — tabloyla aynı değil:** `keyword_miner(keyword, minRelevancy=50)` SellerSprite'tan `order=searches desc`
+- **HAVUZ — tabloyla aynı değil:** `keyword_related_list(seedKeyword, relevancy≥50)` (v1 keyword_miner) SellerSprite'tan `order=searches desc`
   ile gelir; tablo hacme göre ilk `keyword_list_size`(20) satırı gösterir (panel bunları kendi içinde relevancy'ye
   göre dizer — bu yalnızca GÖRÜNÜM sırası). Eskiden ACOS da bu hacme göre kesilmiş 20'den seçiliyordu → ilgili ama
   hacmi düşük keyword'ler hiç girmiyordu. Artık aynı çağrı `size=ACOS_POOL_SIZE`(100) çekilir (EK MCP ÇAĞRISI YOK),
   ACOS havuzun tamamından relevancy'si en yüksek 20 ile hesaplanır. ("samsung water filter" gerçek verisi: eski ilk 5
   %43,9; hacim-20 havuzundan ilk 20 %32,6; ilgili havuzdan ilk 20 %44,3.) `minRelevancy` gerçek çağrıyla doğrulandı
-  (306 → 62). ASIN modunda `traffic_keyword(size=100)` → `trafficPercentage` en yüksek 20; trafik payı 0 olan
+  (306 → 62; v2'de aynı keyword 44). ASIN modunda `keyword_asin_list(size=100)` (v1 traffic_keyword) → `trafficShare` en yüksek 20; trafik payı 0 olan
   keyword (ürüne trafik getirmiyor) sayılmaz (genel kural: sıralama değeri ≤0/None olan satır "ilgili" değil).
 - Skill'deki (amazon-kw-segmenter) anlamsal gruplama bilinçli olarak YOK: gruplar LLM/web yorumuyla kuruluyor,
   sunucuda güvenilir kuralla ayrılamaz; grup ağırlıkları (ör. 70/20/10) keyfi olurdu. İlgililik puanı veri tabanlı.
@@ -804,7 +785,7 @@ yüzden backend'e hiç bağlanmamalı, sahte veri olur.
   gösterilen ad "ACOS (ilgili ilk 20 keyword, ağırlıklı, hesaplanan)". Kâr hesaplayıcının ACOS ön değeri bu sayı.
 - Keyword tablolarındaki satır bazlı ACOS (madde 8'deki `calc_keyword_ad_metrics`) ve **Lansman
   Raporu** (skill gereği ana keyword + kendi fiyatımız) bundan ETKİLENMEZ.
-- `returnFields` `traffic_keyword`'te de BOZUK (null döndü) — kullanma (bkz. madde 2).
+- v2'de `returnFields` yok (v1'de traffic_keyword'te de null döndürüyordu).
 
 ## Kâr analizi (Ürün Analizi → Kâr sekmesi)
 

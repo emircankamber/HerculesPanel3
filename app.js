@@ -1065,7 +1065,7 @@ function renderPanel(data) {
     });
   }
 
-  // Otomatik gelen rakipleri (backend'in competitor_lookup çağrısından) hemen göster
+  // Otomatik gelen rakipleri (backend'in asin_list çağrısından) hemen göster
   if (data.top_competitors && data.top_competitors.length) {
     competitorRows = data.top_competitors.map(i => ({
       asin: i.asin, brand: i.brand, price: i.price,
@@ -2745,7 +2745,7 @@ async function runSettingsAction(btn, fn) {
 
 
 // ---------------------------------------------------------------------------
-// Trendler & Fırsatlar — POST /api/discovery/trending (aba_research_weekly/monthly)
+// Trendler & Fırsatlar — POST /api/discovery/trending (SellerSprite v2 keyword_aba_list — kelime ZORUNLU)
 // ALAN ANLAMI: growth_rate / growth_4w / growth_12w = searchRankGrowthRate,
 // yani arama SIRALAMASININ yükselme oranı (0.909 ≈ 11. sıradan 1. sıraya).
 // Arama hacmi büyümesi DEĞİLDİR → panelde "Sıralama İvmesi". Hacim = searches.
@@ -2770,7 +2770,7 @@ function fmtChange(v) {
 }
 const changeClass = v => v == null ? "text-secondary" : v > 0 ? "text-primary" : v < 0 ? "text-error" : "text-secondary";
 
-/** Kart içi aylık arama hacmi grafiği (aba_research_trend). 3 yıllık periyotta 36 ay, diğerlerinde son 12 ay. */
+/** Kart içi aylık arama hacmi grafiği (keyword_aba_trend). 3 yıllık periyotta 36 ay, diğerlerinde son 12 ay. */
 function drawTrendVolumeChart(canvas, history, months, pc) {
   const rows = (history || []).slice(-months);
   if (!rows.length || !window.Chart) return null;
@@ -2846,6 +2846,12 @@ function readTrendParams() {
   const cat = $("#trd-category").value;
   if (cat) out.category = cat;
   TRD_TEXT_FILTERS.forEach(([sel, key]) => { const v = $(sel).value.trim(); if (v) out[key] = v; });
+  if (!out.include_keywords) {
+    // SellerSprite v2: ABA listesi çapa ister (keyword) — kelimesiz tarama sunucuda 422
+    $("#trd-filters").open = true;
+    $("#trd-include").focus();
+    return { error: "SellerSprite v2'de Trend taraması için en az bir kelime gerekiyor: \"İçermeli (kelime)\" alanına yazın (ör. lamp)." };
+  }
   for (const [sel, key, scale, int] of TRD_NUM_FILTERS) {
     const el = $(sel), raw = el.value.trim();
     if (raw === "") continue;

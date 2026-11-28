@@ -1,17 +1,20 @@
 """
 Trendler & Fırsatlar — kategori listesi, yasak ve metrik filtreleri (saf modül, MCP çağrısı YOK).
 
-GERÇEK MCP ÇAĞRILARIYLA DOĞRULANDI (aba_research_weekly/monthly, US/UK/CA):
+GERÇEK MCP ÇAĞRILARIYLA DOĞRULANDI (v1 aba_research_weekly/monthly, US/UK/CA; v2 keyword_aba_list 2026-11 —
+departments takma adı v2'de de doğrulandı: "toys-and-games" ✓, "Toys & Games" 0 sonuç):
 - `departments` İSTEK parametresi görünen adı DEĞİL Amazon arama takma adını ister: "Toys & Games" → 0 sonuç,
   "toys-and-games" → çalışır. Yanıttaki `departments` alanı ise görünen addır ("Toys & Games").
 - Takma adlar pazar yerine göre değişir (UK'de "toys", CA'da "toys-and-games" 0 sonuç) → yalnızca US listesi
   doğrulandı; diğer pazarlarda kategori filtresi panelde (görünen adla) uygulanır.
-- includeKeywords / excludeKeywords çalışır. minSearches/maxSearches, maxWordCount, minConversionRate,
+- v2: keyword / includeKeywords / asins ÇAPASI ZORUNLU (yoksa QUERY_ANCHOR_REQUIRED). includeKeywords (liste, OR) /
+  excludeKeywords çalışır. v2 sayfalama page{cursor,size}, sonraki sayfa page.hasMore. minSearches/maxSearches, maxWordCount, minConversionRate,
   maxMonopolyClickRate SESSİZCE YOK SAYILIR (2.5M aramalı keyword maxSearches=100000 ile döndü) → sayısal
   filtrelerin HEPSİ burada, Python'da uygulanır.
 - Sayfa başına en fazla 40 kayıt döner (size=100 → 40).
 - `clickShareRate` / `cvsShareRate` = ilk 3 ASIN'in clickRate / conversionRate TOPLAMI (0-1 oran; needoh:
-  .3582+.0751+.0495 = .4828).
+  .3582+.0751+.0495 = .4828). v2'de clickShareRate YOK → top3Asins[].clickShare toplanır; cvsShareRate var
+  (paw patrol toys: .1177+.0535+.017 = .1882 ✓).
 """
 import re
 
@@ -143,27 +146,36 @@ def passes_filters(row: dict, f: dict) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Periyot & keyword hacim geçmişi — aba_research_trend (GERÇEK MCP ÇAĞRISIYLA DOĞRULANDI, "magnetic tiles" US):
-# parametreler DÜZ (request sarmalı YOK: keyword, marketplace, timeGranularity="M"); `data` doğrudan liste,
-# her eleman {"label": "yyyyMM", "searches": int, "rank": int, "date": ms}. Geçmiş 2022-01'den son aya kadar
-# (~57 ay) → 3 yıllık karşılaştırma mümkün. Bu, ABA'nın AYLIK ARAMA HACMİ — sıralama ivmesi değil.
+# Periyot & keyword hacim geçmişi — v2 keyword_aba_trend (GERÇEK ÇAĞRIYLA DOĞRULANDI, "magnetic tiles" US, 2026-11):
+# düz parametreler (keyword, marketplace, granularity="MONTH", metrics=["abaSearchVolume"], dateRange{startDate,
+# endDate}); yanıt {"series": {"abaSearchVolume": [{"date": "yyyy-MM-01", "value": int}, …]}}. dateRange verilmezse
+# yalnızca son 1 yıl döner → ~40 aylık aralık istenir. Bu ABA'nın AYLIK ARAMA HACMİ — sıralama ivmesi değil.
+# (v1 aba_research_trend: `data` liste [{label: "yyyyMM", searches}] — eski önbellek kayıtları için hâlâ okunur.)
 # ---------------------------------------------------------------------------
 # Periyot → ay sayısı. weekly/monthly = SellerSprite'ın kendi haftalık/aylık listesi (dönem karşılaştırması yok).
 PERIOD_MONTHS = {"weekly": None, "monthly": None, "3m": 3, "6m": 6, "9m": 9, "12m": 12, "36m": 36}
 HISTORY_MONTHS = 37          # keyword başına en fazla ay (3 yıl karşılaştırması için 36+1; panel 1 yıl, 3 yıl periyodunda 3 yıl çizer)
-HISTORY_CONCURRENCY = 6      # eşzamanlı aba_research_trend çağrısı
+HISTORY_CONCURRENCY = 6      # eşzamanlı keyword_aba_trend çağrısı
 PERIOD_POOL_MAX = 40         # dönem modunda hacim değişimine göre sıralanacak aday havuzu (sonuç sayısı küçükse)
 
 
+def _history_points(raw) -> list[tuple[str, object]]:
+    if not isinstance(raw, dict):
+        return []
+    series = raw.get("series")
+    if isinstance(series, dict):   # v2
+        pts = series.get("abaSearchVolume") or series.get("searchVolume") or []
+        return [(re.sub(r"\D", "", str(p.get("date") or ""))[:6], p.get("value")) for p in pts if isinstance(p, dict)]
+    data = raw.get("data")         # v1
+    return [(str(it.get("label") or ""), it.get("searches")) for it in (data if isinstance(data, list) else [])
+            if isinstance(it, dict)]
+
+
 def parse_history(raw) -> list[dict]:
-    """aba_research_trend yanıtı → [{"month": "yyyyMM", "searches": int}] (eskiden yeniye, geçersizler atılır)."""
-    data = raw.get("data") if isinstance(raw, dict) else None
+    """keyword_aba_trend (v2) / aba_research_trend (v1) yanıtı → [{"month": "yyyyMM", "searches": int}] (eskiden
+    yeniye, geçersizler atılır)."""
     out = {}
-    for it in data if isinstance(data, list) else []:
-        if not isinstance(it, dict):
-            continue
-        label = str(it.get("label") or "")
-        v = it.get("searches")
+    for label, v in _history_points(raw):
         if not re.fullmatch(r"\d{6}", label) or not isinstance(v, (int, float)) or isinstance(v, bool):
             continue
         out[label] = int(v)

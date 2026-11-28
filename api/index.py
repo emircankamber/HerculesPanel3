@@ -1,17 +1,17 @@
 """
 SellerSprite Private Label Panel — Backend
 
-Akış (bir keyword sorgusunda):
-  1. keyword_miner           -> talep + rekabet + reklam ham verisi + relevancy>50 KW listesi
-  2. product_node            -> kategori node_id_path (market_* tool'ları için gerekli)
-  3. market_research_statistics -> pazar özeti (fiyat, margin, rating, yeni ürünler)
-  4. market_brand_concentration -> marka payı dağılımı
-  5. market_price_distribution  -> fiyat dağılımı
-  6. market_listing_date_distribution -> launch time dağılımı
-  7. market_product_demand_trend -> aylık trafik trendi + return rate
-  8. competitor_lookup        -> top rakiplerin ASIN-bazlı satış/ciro/BSR (returnFields KULLANMADAN)
+Akış (bir keyword sorgusunda, SellerSprite MCP v2 — ayrıntı ve v1 eşleşmesi ss_v2.py'de):
+  1. keyword_batch_info + keyword_related_list -> ana keyword (tam eşleşme) + ilgili KW listesi (relevancy ≥ 50)
+  2. asin_list (keyword, EXACT → PHRASE)       -> gerçek rakiplerin kategorisi (nodeIdPath)
+     yedek: category_search
+  3. category_report_detail (30 gün + 24 ay)    -> pazar özeti (fiyat, marj, rating, yeni ürün) + iade oranı
+  4. category_top_list (brand)                  -> marka payı dağılımı
+  5. category_trend (price, shelfTime)          -> fiyat ve launch time dağılımı
+  6. keyword_trend                              -> keyword'ün aylık arama hacmi
+  7. asin_list (categoryId)                     -> kategorinin en çok satanları (top rakipler)
 
-Test edilmiş gerçek tool davranışları için mcp_client.py'nin docstring'ine bak.
+Test edilmiş gerçek tool davranışları için mcp_client.py ve ss_v2.py docstring'lerine bak.
 """
 import os
 import sys
@@ -36,7 +36,8 @@ from fastapi.responses import Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from mcp_client import call_tool
+from mcp_client import call_tool, SellerSpriteError
+import ss_v2
 from scoring import calc_keyword_ad_metrics, calc_profit, pre_assessment, DEFAULT_THRESHOLDS, verdict_rule, weighted_top_acos, \
     initial_profit_inputs, net_margin_from_inputs, ACOS_POOL_SIZE, RELEVANCY_BANDS, PROFIT_DEFAULTS
 import signal_engine as se
@@ -227,141 +228,50 @@ async def require_owner(user: dict = Depends(require_user)) -> dict:
 # ---------------------------------------------------------------------------
 # Yardımcı: SellerSprite yanıtlarından liste çıkar (gerçek veriyle doğrulandı)
 # ---------------------------------------------------------------------------
-def _parse_keyword_trend(resp: dict, last_n: int = 12) -> list:
-    """
-    keyword_research_trends'in gerçek yanıt şekli: "data" DOĞRUDAN bir liste,
-    her ay için {"time": "2026年07月", "search": 19813, "purchase": 1921, ...}.
-    "time" alanı Çince format — "2026-07" gibi okunabilir hale çeviriyoruz.
-    Grafik kalabalık olmasın diye son `last_n` ay döndürülür (veri zaten
-    kronolojik sıralı geliyor).
-    """
-    items = resp.get("data") if isinstance(resp.get("data"), list) else []
-    parsed = []
-    for it in items:
-        m = re.match(r"(\d{4})年(\d{1,2})月", it.get("time", ""))
-        month_label = f"{m.group(1)}-{int(m.group(2)):02d}" if m else it.get("time")
-        parsed.append({
-            "month": month_label,
-            "search_volume": it.get("search"),
-            "purchases": it.get("purchase"),
-        })
-    return parsed[-last_n:] if parsed else []
-
-
-def _extract_list(resp: dict) -> list:
-    """
-    KRİTİK BULGU (gerçek MCP çağrılarıyla doğrulandı): market_brand_concentration,
-    market_price_distribution, market_listing_date_distribution, product_node
-    gibi tool'ların "data" alanı DOĞRUDAN BİR LİSTE — {"data": {"items": [...]}}
-    değil. Önceki kod bunu varsaymadığı için brand/price/launch grafikleri hep
-    boş geliyordu. Bu fonksiyon hem "data doğrudan liste" hem "data içinde
-    items/list anahtarlı dict" hem de üst seviye "items" durumlarını kapsar.
-    """
-    d = resp.get("data")
-    if isinstance(d, list):
-        return d
-    if isinstance(d, dict):
-        items = d.get("items")
-        if isinstance(items, list):
-            return items
-        lst = d.get("list")
-        if isinstance(lst, list):
-            return lst
-    top_items = resp.get("items")
-    return top_items if isinstance(top_items, list) else []
-
-
 # ---------------------------------------------------------------------------
 # Yardımcı: kategori node bul (market_* tool'ları için zorunlu)
 # ---------------------------------------------------------------------------
-async def resolve_category_from_competitors(seed_keyword: str, marketplace: str) -> tuple[dict | None, dict, list]:
+async def resolve_category_from_competitors(seed_keyword: str, marketplace: str) -> tuple[dict | None, list]:
     """
     BİRİNCİL YÖNTEM (gerçek veriyle doğrulandı — tahmin değil, gerçek ürün verisi):
-    keyword'den kategori TAHMİN ETMEK yerine, o keyword için gerçekten satan
-    üst rakip ürünlerin KENDİ kategorisini kullanıyoruz.
+    keyword'den kategori TAHMİN ETMEK yerine, o keyword için gerçekten satan üst rakip ürünlerin KENDİ
+    kategorisini (nodeIdPath, en sık görülen) kullanıyoruz.
 
-    KRİTİK DÜZELTME (gerçek veriyle bulundu — "samsung water filter for
-    refrigerators" örneği): matchType=3 (tam başlık eşleşme) UZUN/spesifik
-    keyword'lerde SIFIR sonuç dönebiliyor çünkü hiçbir gerçek ürün başlığı o
-    tam kelime dizisini birebir içermiyor (test: bu keyword'de total=0).
-    Bu durumda önceden direkt tahmin yöntemine düşülüyordu — YANLIŞTI, çünkü
-    matchType=1 (kelime grubu eşleşme) ile aynı keyword'de 5 GERÇEK sonuç
-    geldi, hepsi doğru kategoride (Appliances:...:Water Filters). Bu yüzden
-    artık İKİ deneme yapılıyor: önce matchType=3 (en kesin), boş dönerse
-    matchType=1 (hâlâ gerçek ürün verisi, biraz daha esnek). Yalnızca İKİSİ
-    DE boş dönerse (çok nadir/niş keyword) tahmin yöntemine düşülür.
-
-    Test kanıtı (kısa keyword): "samsung water filter" için matchType=3 ile
-    3 farklı gerçek rakip (Waterspecialist, Waterdrop, ICEPURE) ÜÇÜ DE aynı
-    doğru kategoriyi döndürdü.
-
-    NOT: size=10 yapıldı çünkü bu ÇAĞRININ dönen item listesi aynı zamanda
-    "Top Rakipler" panel bölümü için de kullanılıyor (analyze() içinde) —
-    ayrı bir çağrı yapıp MCP kotasını artırmamak için tek çağrıdan hem
-    kategori hem rakip listesi elde ediliyor.
+    v2: asin_list(keyword, matchType=EXACT) (v1 competitor_lookup matchType=3, tam başlık eşleşmesi); uzun/spesifik
+    keyword'lerde SIFIR sonuç dönebilir ("samsung water filter for refrigerators" örneği) → matchType=PHRASE (v1 1,
+    başlıkta tüm kelimeler). İKİSİ DE boşsa ancak o zaman yedek yönteme düşülür. bestSellingVariant=true: v2
+    varyantları ayrı satır döndürüyor, aynı ürünün 4 varyantı sayımı bozmasın.
+    Dönen ürün listesi, kategori bulunamazsa "Top Rakipler" bölümü için de kullanılır.
     """
     from collections import Counter
 
-    async def _try(match_type: int):
-        result = await call_tool("competitor_lookup", {
-            "keyword": seed_keyword, "marketplace": marketplace,
-            "matchType": match_type, "size": 10,
-            "order": {"field": "total_units", "desc": True},
-        })
-        items = result.get("data", {}).get("items", []) if isinstance(result.get("data"), dict) else []
-        return items, result
-
-    # 1) Önce en kesin: tam eşleşme
-    items, result = await _try(3)
+    items = await ss_v2.products(marketplace, keyword=seed_keyword, match_type="EXACT", size=10)
     if not items:
-        # 2) Boşsa: kelime grubu eşleşme (hâlâ gerçek ürün verisi, tahmin değil)
-        items, result = await _try(1)
+        items = await ss_v2.products(marketplace, keyword=seed_keyword, match_type="PHRASE", size=10)
 
     paths = [it.get("nodeIdPath") for it in items if it.get("nodeIdPath")]
     if not paths:
-        return None, result, items
+        return None, items
     most_common_path, _ = Counter(paths).most_common(1)[0]
     matching_item = next(it for it in items if it.get("nodeIdPath") == most_common_path)
-    return {"nodeIdPath": most_common_path, "nodeLabelPath": matching_item.get("nodeLabelPath")}, result, items
+    return {"nodeIdPath": most_common_path, "nodeLabelPath": matching_item.get("nodeLabelPath")}, items
 
 
-async def resolve_category_node(seed_keyword: str, marketplace: str, preferred_departments: list[str] = None) -> tuple[dict | None, dict, list]:
+async def resolve_category_node(seed_keyword: str, marketplace: str, preferred_departments: list[str] = None) -> tuple[dict | None, list]:
     """
-    YEDEK YÖNTEM — yalnızca resolve_category_from_competitors hiçbir gerçek
-    rakip ürün bulamazsa (nadir/çok yeni/niş keyword'ler) devreye girer.
-    Döndürür: (seçilen node ya da None, HAM tool yanıtı - debug için, top-3 aday).
+    YEDEK YÖNTEM — yalnızca resolve_category_from_competitors hiçbir gerçek rakip ürün bulamazsa devreye girer.
+    Döndürür: (seçilen node ya da None, top-3 aday).
 
-    KRİTİK DÜZELTME (gerçek veriyle test edilerek bulundu): SellerSprite'ın
-    gerçek alan adı "productCount" DEĞİL, "products". Ayrıca "en çok ürünü
-    olan kategoriyi seç" yanlış bir sezgiydi — "water filter" aramasında en
-    çok ürünlü kategori alakasız "Water Sports" çıkıyor. Bunun yerine
-    keyword'deki kelimelerin kategori adıyla örtüşme sayısına göre en
-    alakalı node'u seçiyoruz, eşitlikte ürün sayısı yüksek olanı tercih.
-
-    İKİNCİ DÜZELTME (gerçek veriyle bulundu — "mini magnetic tiles" örneği):
-    Salt metin eşleştirme yetersiz kalabiliyor çünkü Amazon'un kategori adı
-    her zaman aranan kelimeyi içermeyebilir (örn. "magnetic tiles" oyuncakları
-    Amazon'da "Magnetic Building" diye geçiyor, "tile" kelimesi hiç yok).
-    Bu yüzden artık ÖNCE `preferred_departments` (keyword_miner'ın exact-match
-    çağrısından gelen GERÇEK Amazon department sınıflandırması, örn.
-    "Toys & Games") ile eşleşen adaylara filtreliyoruz, SONRA o alt kümede
-    kelime-örtüşme + ürün sayısıyla en iyisini seçiyoruz. Bu, metin
-    eşleştirmeden çok daha güvenilir çünkü Amazon'un kendi gerçek arama
-    sonucu sınıflandırmasına dayanıyor.
-
-    DÜRÜSTLÜK NOTU: preferred_departments'ın da (samsung water filter örneği
-    ile görüldüğü gibi) her zaman doğru üst segmenti ("Appliances") içermeme
-    riski var — bu yüzden BİRİNCİL yöntem artık gerçek rakip ürün verisi
-    (resolve_category_from_competitors). Bu fonksiyon yalnızca o hiç sonuç
-    bulamazsa çalışır. Top-3 aday panelde gösterilir, `category_override_node_id`
-    ile her zaman manuel geçersiz kılınabilir.
+    v2: category_search(keyword) (v1 product_node yerine). DİKKAT: kategori ADINDA arar, ürün sınıflandırması değil
+    ("water filter" → yalnızca "Water Filter Cleaners") — bu yüzden zayıf bir yedek. Seçim: önce
+    `preferred_departments` (ana keyword'ün Amazon department'ları, ör. "Toys & Games") ile eşleşen adaylar, sonra
+    keyword kelimelerinin kategori adıyla örtüşmesi, eşitlikte ürün sayısı ("en çok ürünlü kategori" tek başına
+    yanlıştı: "water filter" → alakasız "Water Sports"). Top-3 aday panelde gösterilir,
+    `category_override_node_id` ile her zaman manuel geçersiz kılınabilir.
     """
-    result = await call_tool("product_node", {"keyword": seed_keyword, "marketplace": marketplace})
-    nodes = result.get("data") or result.get("nodes") or []
-    if isinstance(nodes, dict):
-        nodes = nodes.get("list", [])
+    nodes = await ss_v2.category_candidates(seed_keyword, marketplace)
     if not nodes:
-        return None, result, []
+        return None, []
 
     kw_words = [w.rstrip("s") for w in seed_keyword.lower().split() if len(w) > 2]
 
@@ -369,7 +279,6 @@ async def resolve_category_node(seed_keyword: str, marketplace: str, preferred_d
         label = (n.get("nodeLabelPath") or "").lower()
         return sum(1 for w in kw_words if w in label)
 
-    # Department filtresi: Amazon'un GERÇEK sınıflandırmasına göre öncelik ver
     candidate_pool = nodes
     if preferred_departments:
         wanted = {d.strip().lower() for d in preferred_departments if d}
@@ -381,7 +290,21 @@ async def resolve_category_node(seed_keyword: str, marketplace: str, preferred_d
     best = scored[0]
     top3 = [{"nodeIdPath": n.get("nodeIdPath"), "nodeLabelPath": n.get("nodeLabelPath"),
              "products": n.get("products"), "relevance": relevance(n)} for n in scored[:3]]
-    return best, result, top3
+    return best, top3
+
+
+def _strong_new_brands(items: list[dict]) -> int:
+    """GÜÇLÜ YENİ MARKA (1 yıl) proxy'si: en çok satan rakipler arasında listeleme tarihi son 12 ayda olan DİSTİNCT
+    marka sayısı. DÜRÜSTLÜK NOTU: yalnızca en çok satan ~20 ürünü tarar, pazarın tamamı değil. availableDate v2'de
+    "yyyy-MM-dd" metni (v1 ms) — ss_v2.available_ms ikisini de okur."""
+    one_year_ms = 365 * 24 * 3600 * 1000
+    now_ms = time.time() * 1000
+    out = set()
+    for it in items:
+        ms = ss_v2.available_ms(it.get("availableDate"))
+        if it.get("brand") and ms is not None and (now_ms - ms) <= one_year_ms:
+            out.add(it.get("brand"))
+    return len(out)
 
 
 # ---------------------------------------------------------------------------
@@ -392,11 +315,6 @@ class PreCost(BaseModel):
     cogs: float | None = Field(None, ge=0, le=100000)
     fba: float | None = Field(None, ge=0, le=100000)
     gen: float | None = Field(None, ge=0, le=100)
-
-
-def _return_rate(demand_trend: dict) -> float | None:
-    d = demand_trend.get("data") if isinstance(demand_trend, dict) else None
-    return d["returnRatio"] / 100 if isinstance(d, dict) and d.get("returnRatio") is not None else None
 
 
 class AnalyzeRequest(BaseModel):
@@ -484,35 +402,23 @@ async def analyze(req: AnalyzeRequest, user: dict = Depends(require_auth)):
 
     try:
         # 2) Ana keyword verisi — İKİ AYRI ÇAĞRI:
-        #    (a) keywordList: TAM EŞLEŞME — sadece verdiğin keyword'ün kendi verisi
-        #        (SellerSprite şema notu: "精准匹配,只会返回传入的关键词数据" = exact match,
-        #        yalnızca verilen keyword'ün verisini döner, ilişkili kelime YOK).
-        #        Ön değerlendirme/PPC bloğu için "phrase/broad değil, exact istiyoruz" gereksinimi bu.
-        #    (b) keyword: GENİŞ EŞLEŞME — "Relevant Keywords" genişletme tablosu için
-        #        (bilerek geniş: ilişkili/benzer kelimeleri de görmek istiyoruz).
-        exact_kw_data = await call_tool("keyword_miner", {
-            "keywordList": [req.keyword],
-            "marketplace": req.marketplace,
-        })
-        kw_data = await call_tool("keyword_miner", {
-            "keyword": req.keyword,
-            "marketplace": req.marketplace,
-            "minRelevancy": req.top_relevancy,
-            # Tablo hacme göre ilk keyword_list_size satırı gösterir; Kriter 03 (ACOS) ise bu İLGİLİ havuzun
-            # tamamından ilgililiği en yüksek 20'yi kullanır — ek MCP çağrısı yok, aynı çağrı daha büyük sayfa.
-            "size": max(req.keyword_list_size, ACOS_POOL_SIZE),
-            "order": {"field": "searches", "desc": True},
-        })
+        #    (a) keyword_batch_info: TAM EŞLEŞME — yalnızca verilen keyword'ün kendi verisi (v1 keyword_miner
+        #        keywordList). Ön değerlendirme/PPC bloğu için exact istiyoruz, geniş eşleşme değil.
+        #    (b) keyword_related_list: GENİŞ — "Relevant Keywords" tablosu (bilerek ilişkili kelimeler).
+        #        Tablo hacme göre ilk keyword_list_size satırı gösterir; Kriter 03 (ACOS) bu İLGİLİ havuzun
+        #        tamamından ilgililiği en yüksek 20'yi kullanır — ek çağrı yok, aynı çağrı daha büyük sayfa.
+        exact_items, raw_items = await asyncio.gather(
+            ss_v2.keyword_exact(req.keyword, req.marketplace),
+            ss_v2.keyword_related(req.keyword, req.marketplace, req.top_relevancy,
+                                  max(req.keyword_list_size, ACOS_POOL_SIZE)),
+        )
 
         # 3) Kategori node'u bul (ya da manuel override kullan)
         #    BİRİNCİL YÖNTEM: gerçek rakip ürünlerin kendi kategorisi (tahmin değil).
-        #    Yalnızca bu hiç sonuç bulamazsa department-filtreli tahmin yöntemine düşülür.
-        #    Bu ÇAĞRI aynı zamanda "Top Rakipler" panel bölümünü de otomatik doldurur
-        #    (ayrı bir MCP çağrısı yapmadan — kota tasarrufu).
+        #    Yalnızca bu hiç sonuç bulamazsa department-filtreli yedek yönteme düşülür.
         category_candidates = []
-        product_node_raw = None
         preferred_departments = []
-        node_from_competitors, competitor_category_raw, competitor_items = await resolve_category_from_competitors(req.keyword, req.marketplace)
+        node_from_competitors, competitor_items = await resolve_category_from_competitors(req.keyword, req.marketplace)
 
         if req.category_override_node_id:
             node_id_path = req.category_override_node_id
@@ -521,88 +427,38 @@ async def analyze(req: AnalyzeRequest, user: dict = Depends(require_auth)):
             node_id_path = node_from_competitors["nodeIdPath"]
             category_used_label = f"{node_from_competitors['nodeLabelPath']} (gerçek rakip ürün verisinden)"
         else:
-            # Yedek: gerçek rakip bulunamadı, department-filtreli tahmine düş
-            exact_items_for_dept = exact_kw_data.get("data", {}).get("items", []) if isinstance(exact_kw_data.get("data"), dict) else []
-            if exact_items_for_dept:
-                preferred_departments = [d.get("label") for d in exact_items_for_dept[0].get("departments", []) if d.get("label")]
-            node, product_node_raw, category_candidates = await resolve_category_node(
+            # Yedek: gerçek rakip bulunamadı, department-filtreli tahmine düş. Department'lar ana keyword'ün
+            # ilgili listesindeki kendi satırından (batch_info department döndürmüyor).
+            own = next((r for r in raw_items if (r.get("keyword") or "").lower() == req.keyword.lower()), None)
+            if own:
+                preferred_departments = [d.get("label") for d in own.get("departments") or []
+                                         if isinstance(d, dict) and d.get("label")]
+            node, category_candidates = await resolve_category_node(
                 req.keyword, req.marketplace, preferred_departments=preferred_departments)
             node_id_path = node.get("nodeIdPath") if node else None
             category_used_label = (node.get("nodeLabelPath") + " (tahmin — yedek yöntem)") if node else None
 
-        # TOP RAKİPLER — KRİTİK DÜZELTME:
-        # Eskiden kategori tespiti için yapılan matchType=3 (birebir başlık eşleşme)
-        # çağrısının sonucu rakip listesi olarak da kullanılıyordu. Sorun: bu, ürün
-        # BAŞLIĞINDA aranan kelimeyi birebir arıyor — Samsung'un kendi ürününün
-        # başlığı "SAMSUNG Genuine Filter for Refrigerator HAF-QIN/EXP" olduğu için
-        # "samsung water filter" aramasında ORİJİNAL ÜRÜN listeye HİÇ GİRMİYORDU;
-        # sadece başlığında o kelime dizisi geçen compatible markalar geliyordu.
-        # Çözüm: kategori belli olduktan sonra o kategorinin GERÇEK EN ÇOK SATANLARINI
-        # ayrı bir çağrıyla çekiyoruz (nodeIdPath + satış adedine göre sıralı, 20 ürün).
+        # TOP RAKİPLER — başlık eşleşmesiyle DEĞİL, kategorinin GERÇEK en çok satanları (satış adedine göre 20).
+        # Başlık eşleşmesi orijinal üreticiyi dışlıyordu ("SAMSUNG Genuine Filter for Refrigerator HAF-QIN/EXP"
+        # başlığında "water" yok → "samsung water filter"da Samsung'un kendi ürünü listede değildi).
         top_competitor_items = competitor_items or []
         if node_id_path:
-            best_sellers_raw = await call_tool("competitor_lookup", {
-                "marketplace": req.marketplace, "nodeIdPath": node_id_path, "size": 20,
-                "order": {"field": "total_units", "desc": True}, "variation": "N",
-            })
-            bs_items = best_sellers_raw.get("data", {}).get("items", []) if isinstance(best_sellers_raw.get("data"), dict) else []
+            bs_items = await ss_v2.products(req.marketplace, category=node_id_path, size=20)
             if bs_items:
                 top_competitor_items = bs_items
 
-        top_competitors = [{
-            "asin": it.get("asin"), "brand": it.get("brand"), "title": it.get("title"),
-            "price": it.get("price") or it.get("averagePrice"),
-            "units": it.get("units") or it.get("amzUnit"),
-            "revenue": it.get("revenue") or it.get("amzSales"),
-            "bsr": it.get("bsr"), "rating": it.get("rating"), "ratings": it.get("ratings"),
-            "fulfillment": it.get("fulfillment"), "availableDate": it.get("availableDate"),
-        } for it in top_competitor_items]
+        top_competitors = [{k: it.get(k) for k in ("asin", "brand", "title", "price", "units", "revenue", "bsr",
+                                                   "rating", "ratings", "fulfillment", "availableDate")}
+                           for it in top_competitor_items]
+        strong_new_brands_count = _strong_new_brands(top_competitor_items)
 
-        # GÜÇLÜ YENİ MARKA (1 yıl) — gerçek veriden hesaplanan proxy:
-        # Kategorinin en çok satan ürünleri arasında, listeleme tarihi
-        # (availableDate, gerçek Amazon verisi) son 12 ay içinde olan DİSTİNCT
-        # marka sayısı.
-        # DÜRÜSTLÜK NOTU: Bu tüm pazarı değil, yalnızca en çok satan ~20 ürünü
-        # tarar — küçük örneklemli bir göstergedir, pazarın TAMAMINDA kaç yeni
-        # markanın güçlendiğinin kesin sayımı değildir. Yine de tahmin değil,
-        # gerçek ASIN-bazlı listeleme tarihi verisine dayanır.
-        one_year_ms = 365 * 24 * 3600 * 1000
-        now_ms = time.time() * 1000
-        recent_brands = {
-            it.get("brand") for it in top_competitor_items
-            if it.get("brand") and it.get("availableDate") and (now_ms - it["availableDate"]) <= one_year_ms
-        }
-        strong_new_brands_count = len(recent_brands)
+        mk = await ss_v2.market(node_id_path, req.marketplace) if node_id_path else {
+            "market_stats": {}, "brand_items": [], "price_items": [], "launch_items": [], "return_rate": None}
 
-        market_stats = {}
-        brand_conc = {}
-        price_dist = {}
-        launch_dist = {}
-        demand_trend = {}
-        if node_id_path:
-            market_stats, brand_conc, price_dist, launch_dist, demand_trend = await asyncio.gather(
-                call_tool("market_research_statistics", {"marketplace": req.marketplace, "nodeIdPath": node_id_path, "topN": 10}),
-                call_tool("market_brand_concentration", {"marketplace": req.marketplace, "nodeIdPath": node_id_path, "topN": 10}),
-                call_tool("market_price_distribution", {"marketplace": req.marketplace, "nodeIdPath": node_id_path, "topN": 10}),
-                call_tool("market_listing_date_distribution", {"marketplace": req.marketplace, "nodeIdPath": node_id_path, "topN": 10}),
-                call_tool("market_product_demand_trend", {"marketplace": req.marketplace, "nodeIdPath": node_id_path, "topN": 10}),
-            )
-
-        # KEYWORD'ÜN KENDİ ARAMA HACMİ TRENDİ — KRİTİK DÜZELTME:
-        # Panel eskiden "Trafik Trendi" grafiğinde market_product_demand_trend'in
-        # glanceViews (KATEGORİ genelindeki milyonlarca sayfa görüntülenmesi)
-        # alanını gösteriyordu — bu keyword'ün arama hacmiyle karışabiliyordu ve
-        # sayılar (4-5 milyon) yanıltıcıydı. Gerçek MCP çağrısıyla doğrulandı:
-        # keyword_research_trends bu KEYWORD'ün kendi aylık arama hacmini
-        # (search alanı) veriyor — asıl istenen bu. Ayrı, doğru bir alan olarak
-        # ekleniyor; demand_trend (return_rate için) DEĞİŞMEDİ, ayrıca duruyor.
-        kw_trend_raw = await call_tool("keyword_research_trends", {
-            "keyword": req.keyword, "marketplace": req.marketplace,
-        }, wrap_in_request=False)
-        search_volume_trend = _parse_keyword_trend(kw_trend_raw)
+        # KEYWORD'ÜN KENDİ ARAMA HACMİ TRENDİ (kategori geneli sayfa görüntülenmesi DEĞİL)
+        search_volume_trend = await ss_v2.keyword_volume_trend(req.keyword, req.marketplace)
 
         # 4) Keyword listesindeki her satır için hesaplanan reklam metrikleri (GENİŞ liste — tablo için)
-        raw_items = kw_data.get("data", {}).get("items", []) if isinstance(kw_data.get("data"), dict) else kw_data.get("items", [])
         keyword_rows = []
         for item in raw_items:
             metrics = calc_keyword_ad_metrics(
@@ -615,8 +471,7 @@ async def analyze(req: AnalyzeRequest, user: dict = Depends(require_auth)):
             )
             keyword_rows.append({**item, **metrics})
 
-        # 5) Ana hedef keyword'ün metrikleri — ARTIK exact_kw_data'DAN (tam eşleşme, phrase/broad değil)
-        exact_items = exact_kw_data.get("data", {}).get("items", []) if isinstance(exact_kw_data.get("data"), dict) else []
+        # 5) Ana hedef keyword'ün metrikleri — exact_items'TAN (tam eşleşme, phrase/broad değil)
         main_row = exact_items[0] if exact_items else None
         if main_row:
             main_row = {**main_row, **calc_keyword_ad_metrics(
@@ -641,37 +496,29 @@ async def analyze(req: AnalyzeRequest, user: dict = Depends(require_auth)):
         if main_row and (main_idx is None or main_idx >= req.keyword_list_size):
             keyword_rows.insert(0, acos_pool[main_idx] if main_idx is not None else main_row)
 
-        # 6) Top brand share (brand_conc'tan) — GERÇEK ALAN ADI: totalRevenueRatio
-        #    (brand_conc "data" doğrudan liste, "share"/"percentage" değil)
-        brand_items = _extract_list(brand_conc)
-        top_brand_share = max((b.get("totalRevenueRatio", 0) for b in brand_items), default=None) if brand_items else None
+        # 6) Top brand share — totalRevenueRatio (v2 category_top_list.revenueShare, 0-1)
+        brand_items = mk["brand_items"]
+        top_brand_share = max((b.get("totalRevenueRatio") or 0 for b in brand_items), default=None) if brand_items else None
 
-        # 7) Ön değerlendirme (kar analizi girdisi olmadan ilk taslak; kullanıcı kar
-        #    analizine değer girince /api/profit ile net_margin güncellenir)
-        stats_data = market_stats.get("data", market_stats)
+        # 7) Ön değerlendirme
+        stats_data = mk["market_stats"]
 
-        # GROSS MARGIN — gerçek MCP çağrısıyla doğrulandı: market_research_statistics'in
-        # "avgProfit" alanı, o KATEGORİDEKİ ürünlerin ortalama gross margin'i (örn. 68.19
-        # şeklinde — zaten yüzde olarak, 0-1 oranı DEĞİL). Bu, senin spesifik ürününün marjı
-        # değil, PAZAR ORTALAMASI — ön değerlendirmenin "bu pazar tipik olarak %65+ marj
-        # destekliyor mu" sorusu için doğru kaynak zaten bu. Ürüne özgü gerçek marj için
-        # kar analizi (COGS'a dayalı) kullanılmaya devam eder — o ayrı bir şey.
+        # GROSS MARGIN — category_report_detail.avgProfit: KATEGORİ ortalama brüt marjı, YÜZDE sayısı
+        # (64.06 = %64.06). Ürüne özgü marj değil, pazar ortalaması — ürün marjı kâr analizinde (COGS'la).
         raw_gross_margin = stats_data.get("avgProfit")
         gross_margin = (raw_gross_margin / 100 if raw_gross_margin > 1 else raw_gross_margin) if raw_gross_margin is not None else None
 
-        # Kullanıcının Ayarlar'da özelleştirdiği eşikler (varsa) — yoksa
-        # pre_assessment zaten DEFAULT_THRESHOLDS'a düşer (bkz. scoring.py).
+        # Kullanıcının Ayarlar'da özelleştirdiği eşikler (varsa) — yoksa DEFAULT_THRESHOLDS (scoring.py).
         user_thresholds = await db.get_user_thresholds(uid)
 
         # Kriter 03: ilgili havuzdan relevancy'si en yüksek 20 keyword'ün ağırlıklı ACOS'u (her keyword kendi avgPrice'ıyla)
         acos_detail = weighted_top_acos(acos_pool, "relevancy", lambda r: r.get("avgPrice"), bands=RELEVANCY_BANDS)
         # Kriter 06 (Net Kâr Marjı): panelin kâr hesaplayıcısıyla AYNI başlangıç değerleri (scoring.initial_profit_inputs)
-        # → kaydedilen ön öneri (Geçmiş / Ana Sayfa) panelde ilk görünenle aynı olur.
         assess_inputs = {
             "avg_price": stats_data.get("avgPrice"), "gross_margin": gross_margin, "acos_detail": acos_detail,
             "top_brand_share": top_brand_share,
-            "strong_new_brands": strong_new_brands_count,  # top 10 rakip availableDate proxy'si (bkz. yukarıdaki not)
-            "return_rate": _return_rate(demand_trend),
+            "strong_new_brands": strong_new_brands_count,  # en çok satan rakiplerin availableDate proxy'si
+            "return_rate": mk["return_rate"],
         }
         profit_inputs, assessment = _initial_assessment(assess_inputs, user_thresholds, pre_cost)
 
@@ -684,20 +531,14 @@ async def analyze(req: AnalyzeRequest, user: dict = Depends(require_auth)):
             "keyword_rows": keyword_rows,
             "market_stats": stats_data,
             "brand_concentration": brand_items,
-            "price_distribution": _extract_list(price_dist),
-            "launch_distribution": _extract_list(launch_dist),
-            "demand_trend": demand_trend,
-            "search_volume_trend": search_volume_trend,  # keyword'ün KENDİ arama hacmi (bkz. _parse_keyword_trend)
-            # GERÇEK PAZAR İADE ORANI — market_product_demand_trend'in "returnRatio"
-            # alanından (gerçek MCP çağrısıyla doğrulandı: örn. 3.1668 = %3.1668,
-            # yani ham değer zaten yüzde sayısı, /100 ile orana çevriliyor).
-            # Kar analizi hesaplayıcısını gerçek veriyle doldurmak için kullanılır.
-            "market_return_rate": (
-                (demand_trend.get("data", {}) or {}).get("returnRatio") / 100
-                if isinstance(demand_trend.get("data"), dict) and demand_trend.get("data", {}).get("returnRatio") is not None
-                else None
-            ),
-            "top_competitors": top_competitors,  # otomatik çekildi (competitor_lookup, matchType=3)
+            "price_distribution": mk["price_items"],
+            "launch_distribution": mk["launch_items"],
+            "demand_trend": {"data": {"returnRatio": mk["return_rate"] * 100}} if mk["return_rate"] is not None else {},
+            "search_volume_trend": search_volume_trend,  # keyword'ün KENDİ arama hacmi (ss_v2.keyword_volume_trend)
+            # GERÇEK PAZAR İADE ORANI (0-1) — category_report_detail(LAST_24_MONTHS).summary.returnRatio /100.
+            "market_return_rate": mk["return_rate"],
+            "top_competitors": top_competitors,  # kategorinin en çok satanları (asin_list, total_units)
+            "data_source": "sellersprite-v2",
             "pre_assessment": assessment,
             "profit_inputs": profit_inputs,  # kâr hesaplayıcısının başlangıç değerleri (Kriter 06 bunlarla)
         }
@@ -717,19 +558,19 @@ async def analyze(req: AnalyzeRequest, user: dict = Depends(require_auth)):
 # Top rakipler — ASIN listesi verilince gerçek satış/ciro/BSR çeker
 # ---------------------------------------------------------------------------
 class CompetitorsRequest(BaseModel):
-    asins: list[str]
+    asins: list[str] = Field(..., min_length=1, max_length=40)
     marketplace: str = "US"
 
 
 @app.post("/api/competitors")
 async def competitors(req: CompetitorsRequest, user: dict = Depends(require_auth)):
-    """
-    NOT: competitor_lookup verdiğin ASIN listesini birebir DÖNDÜRMEYEBİLİR —
-    kategori/başlık eşleşmesiyle en güçlü rakipleri getirir. Birebir ASIN
-    verisi gerekiyorsa asin_detail tool'unu ayrı ayrı çağır.
-    """
-    result = await call_tool("competitor_lookup", {"asins": req.asins, "marketplace": req.marketplace})
-    return result
+    """Verilen ASIN'lerin birebir verisi (v2 asin_list(asins), ≤40) — panelin beklediği {items: [...]} biçiminde."""
+    asins = [a.strip().upper() for a in req.asins if a and a.strip()]
+    try:
+        items = await ss_v2.products(req.marketplace, asins=asins, size=len(asins))
+    except Exception as e:
+        raise HTTPException(502, f"SellerSprite MCP hatası: {e}")
+    return {"items": items}
 
 
 # ---------------------------------------------------------------------------
@@ -1583,7 +1424,7 @@ async def hit_rate(user: dict = Depends(require_auth)):
 # NOT (dürüstlük): Keepa çapraz kontrolü ve Google Trends (pytrends) entegrasyonu
 # HENÜZ YOK. Bu ortamda Keepa API erişimi/anahtarı yoktu, pytrends ayrı bir
 # bağımlılık + Google'a ağ erişimi gerektiriyor (Vercel prod'da muhtemelen
-# çalışır ama test edilmedi). Şimdilik yalnızca keyword_miner ile tarama
+# çalışır ama test edilmedi). Şimdilik yalnızca keyword_related_list ile tarama
 # yapılıyor; Keepa/Trends filtreleri sonraki bir adımda eklenmeli.
 class DiscoveryRunRequest(BaseModel):
     lane: str  # keyword_cluster | sub_niche | new_product_radar | replacement_consumable | competitor_watch
@@ -1596,10 +1437,7 @@ async def discovery_run(req: DiscoveryRunRequest, user: dict = Depends(require_a
     run_id = await db.create_discovery_run(req.lane, {"seed_keywords": req.seed_keywords, "marketplace": req.marketplace})
     candidates = []
     for seed in req.seed_keywords:
-        kw_data = await call_tool("keyword_miner", {
-            "keyword": seed, "marketplace": req.marketplace, "minRelevancy": 50, "size": 10,
-        })
-        items = kw_data.get("data", {}).get("items", []) if isinstance(kw_data.get("data"), dict) else []
+        items = await ss_v2.keyword_related(seed, req.marketplace, 50, 10)
         for item in items:
             kw = item.get("keyword")
             if not kw:
@@ -1896,11 +1734,11 @@ class AnalyzeAsinRequest(BaseModel):
 @app.post("/api/analyze-asin")
 async def analyze_asin(req: AnalyzeAsinRequest, user: dict = Depends(require_auth)):
     """
-    ASIN girildiğinde:
-      1. competitor_lookup(asins=[ASIN]) -> ürün detayı + GERÇEK kategori (nodeIdPath)
-         (kategori TAHMİN EDİLMEZ — ürünün kendi browse-node'u kullanılır)
-      2. traffic_keyword (reverse ASIN)  -> bu ASIN'in trafik aldığı keyword listesi
-      3. market_* çağrıları              -> ürünün kendi kategorisiyle pazar analizi
+    ASIN girildiğinde (SellerSprite v2):
+      1. asin_list(asins=[ASIN])  -> ürün detayı + GERÇEK kategori (tam nodeIdPath; asin_detail yalnızca kök
+         kategoriyi veriyor). Kategori TAHMİN EDİLMEZ — ürünün kendi browse-node'u kullanılır.
+      2. keyword_asin_list        -> bu ASIN'in trafik aldığı keyword listesi (reverse ASIN)
+      3. category_* çağrıları      -> ürünün kendi kategorisiyle pazar analizi
     Çıktı, /api/analyze ile AYNI şekildedir; frontend aynı paneli yeniden kullanır.
     """
     asin = req.asin.strip().upper()
@@ -1916,25 +1754,19 @@ async def analyze_asin(req: AnalyzeAsinRequest, user: dict = Depends(require_aut
 
     try:
         # 1) Ürün detayı + gerçek kategori
-        detail_raw = await call_tool("competitor_lookup", {
-            "asins": [asin], "marketplace": req.marketplace, "variation": "N",
-        })
-        detail_items = detail_raw.get("data", {}).get("items", []) if isinstance(detail_raw.get("data"), dict) else []
-        if not detail_items:
+        detail_items = await ss_v2.products(req.marketplace, asins=[asin], size=1)
+        product = next((p for p in detail_items if (p.get("asin") or "").upper() == asin), None) or \
+            (detail_items[0] if detail_items else None)
+        if not product:
             raise HTTPException(404, f"{asin} için ürün verisi bulunamadı — ASIN'i ve pazarı kontrol edin.")
-        product = detail_items[0]
         node_id_path = product.get("nodeIdPath")
         category_used_label = (product.get("nodeLabelPath") or "") + " (ASIN'in kendi kategorisi)"
-        asin_price = product.get("price") or product.get("averagePrice")
+        asin_price = product.get("price")
 
-        # 2) Reverse ASIN — trafik keyword'leri
-        rev_raw = await call_tool("traffic_keyword", {
-            "asin": asin, "marketplace": req.marketplace,
-            # Tablo hacme göre ilk keyword_list_size; Kriter 03 havuzun tamamından trafik payı en yüksek 20
-            "size": max(req.keyword_list_size, ACOS_POOL_SIZE),
-            "order": {"field": "searches", "desc": True},
-        })
-        rev_items = rev_raw.get("data", {}).get("items", []) if isinstance(rev_raw.get("data"), dict) else []
+        # 2) Reverse ASIN — trafik keyword'leri. Tablo hacme göre ilk keyword_list_size; Kriter 03 havuzun
+        #    tamamından trafik payı en yüksek 20.
+        rev_items, total_traffic_keywords = await ss_v2.traffic_keywords(
+            asin, req.marketplace, max(req.keyword_list_size, ACOS_POOL_SIZE))
 
         keyword_rows = []
         for item in rev_items:
@@ -1945,17 +1777,10 @@ async def analyze_asin(req: AnalyzeAsinRequest, user: dict = Depends(require_aut
                 bid=item.get("bid"), avg_price=asin_price,
                 impressions=item.get("impressions"), searches=item.get("searches"),
             )
-            badges = item.get("badges") or []
-            rank_pos = (item.get("rankPosition") or {}).get("position")
             keyword_rows.append({
                 **item, **metrics,
                 "avgPrice": asin_price,
                 "relevancy": round((item.get("trafficPercentage") or 0) * 100, 1),  # trafik payı %
-                "organic_rank": rank_pos,
-                "ad_rank": (item.get("adPosition") or {}).get("position"),
-                "is_organic": "naturalSearching" in badges,
-                "is_ad": "ads" in badges,
-                "is_amazon_choice": "amazonChoice" in badges,
             })
 
         # Ana satır = en yüksek trafik payına sahip keyword
@@ -1969,51 +1794,24 @@ async def analyze_asin(req: AnalyzeAsinRequest, user: dict = Depends(require_aut
         keyword_rows = table
 
         # 3) Pazar analizi (ürünün kendi kategorisiyle)
-        market_stats = brand_conc = price_dist = launch_dist = demand_trend = {}
-        if node_id_path:
-            market_stats, brand_conc, price_dist, launch_dist, demand_trend = await asyncio.gather(
-                call_tool("market_research_statistics", {"marketplace": req.marketplace, "nodeIdPath": node_id_path, "topN": 10}),
-                call_tool("market_brand_concentration", {"marketplace": req.marketplace, "nodeIdPath": node_id_path, "topN": 10}),
-                call_tool("market_price_distribution", {"marketplace": req.marketplace, "nodeIdPath": node_id_path, "topN": 10}),
-                call_tool("market_listing_date_distribution", {"marketplace": req.marketplace, "nodeIdPath": node_id_path, "topN": 10}),
-                call_tool("market_product_demand_trend", {"marketplace": req.marketplace, "nodeIdPath": node_id_path, "topN": 10}),
-            )
+        mk = await ss_v2.market(node_id_path, req.marketplace) if node_id_path else {
+            "market_stats": {}, "brand_items": [], "price_items": [], "launch_items": [], "return_rate": None}
 
-        # ASIN'in EN ÇOK trafik aldığı kelimenin arama hacmi trendi (bkz. keyword
-        # akışındaki aynı isimli notta anlatılan gerekçe — kategori geneli değil,
-        # bu ürünün asıl aranma kanalının kendi arama hacmi).
+        # ASIN'in EN ÇOK trafik aldığı kelimenin arama hacmi trendi (bu ürünün asıl aranma kanalı)
         search_volume_trend = []
         if main_row and main_row.get("keyword"):
-            kw_trend_raw = await call_tool("keyword_research_trends", {
-                "keyword": main_row["keyword"], "marketplace": req.marketplace,
-            }, wrap_in_request=False)
-            search_volume_trend = _parse_keyword_trend(kw_trend_raw)
+            search_volume_trend = await ss_v2.keyword_volume_trend(main_row["keyword"], req.marketplace)
 
-        # 4) Aynı kategorideki top rakipler (bu ASIN hariç)
-        comp_raw = await call_tool("competitor_lookup", {
-            "marketplace": req.marketplace, "nodeIdPath": node_id_path, "size": 20,
-            "order": {"field": "total_units", "desc": True}, "variation": "N",
-        }) if node_id_path else {}
-        comp_items = comp_raw.get("data", {}).get("items", []) if isinstance(comp_raw.get("data"), dict) else []
-        top_competitors = [{
-            "asin": it.get("asin"), "brand": it.get("brand"), "title": it.get("title"),
-            "price": it.get("price") or it.get("averagePrice"),
-            "units": it.get("units") or it.get("amzUnit"),
-            "revenue": it.get("revenue") or it.get("amzSales"),
-            "bsr": it.get("bsr"), "rating": it.get("rating"), "ratings": it.get("ratings"),
-            "fulfillment": it.get("fulfillment"), "availableDate": it.get("availableDate"),
-        } for it in comp_items]
+        # 4) Aynı kategorideki top rakipler
+        comp_items = await ss_v2.products(req.marketplace, category=node_id_path, size=20) if node_id_path else []
+        top_competitors = [{k: it.get(k) for k in ("asin", "brand", "title", "price", "units", "revenue", "bsr",
+                                                   "rating", "ratings", "fulfillment", "availableDate")}
+                           for it in comp_items]
+        strong_new_brands_count = _strong_new_brands(comp_items)
 
-        one_year_ms = 365 * 24 * 3600 * 1000
-        now_ms = time.time() * 1000
-        strong_new_brands_count = len({
-            it.get("brand") for it in comp_items
-            if it.get("brand") and it.get("availableDate") and (now_ms - it["availableDate"]) <= one_year_ms
-        })
-
-        brand_items = _extract_list(brand_conc)
-        top_brand_share = max((b.get("totalRevenueRatio", 0) for b in brand_items), default=None) if brand_items else None
-        stats_data = market_stats.get("data", market_stats)
+        brand_items = mk["brand_items"]
+        top_brand_share = max((b.get("totalRevenueRatio") or 0 for b in brand_items), default=None) if brand_items else None
+        stats_data = mk["market_stats"]
         raw_gm = stats_data.get("avgProfit")
         gross_margin = (raw_gm / 100 if raw_gm and raw_gm > 1 else raw_gm) if raw_gm is not None else None
 
@@ -2021,7 +1819,7 @@ async def analyze_asin(req: AnalyzeAsinRequest, user: dict = Depends(require_aut
         assess_inputs = {
             "avg_price": stats_data.get("avgPrice"), "gross_margin": gross_margin, "acos_detail": acos_detail,
             "top_brand_share": top_brand_share, "strong_new_brands": strong_new_brands_count,
-            "return_rate": _return_rate(demand_trend),
+            "return_rate": mk["return_rate"],
         }
         profit_inputs, assessment = _initial_assessment(assess_inputs, user_thresholds, pre_cost)
 
@@ -2036,7 +1834,7 @@ async def analyze_asin(req: AnalyzeAsinRequest, user: dict = Depends(require_aut
                 "bsr": product.get("bsr"), "rating": product.get("rating"),
                 "ratings": product.get("ratings"), "fulfillment": product.get("fulfillment"),
                 "availableDate": product.get("availableDate"),
-                "total_traffic_keywords": rev_raw.get("data", {}).get("total") if isinstance(rev_raw.get("data"), dict) else None,
+                "total_traffic_keywords": total_traffic_keywords,
             },
             "category_used": category_used_label,
             "fetched_at_iso": datetime.now(timezone.utc).isoformat(),  # her arama gerçekten canlı mı doğrulamak için
@@ -2044,15 +1842,13 @@ async def analyze_asin(req: AnalyzeAsinRequest, user: dict = Depends(require_aut
             "keyword_rows": keyword_rows,
             "market_stats": stats_data,
             "brand_concentration": brand_items,
-            "price_distribution": _extract_list(price_dist),
-            "launch_distribution": _extract_list(launch_dist),
-            "demand_trend": demand_trend,
+            "price_distribution": mk["price_items"],
+            "launch_distribution": mk["launch_items"],
+            "demand_trend": {"data": {"returnRatio": mk["return_rate"] * 100}} if mk["return_rate"] is not None else {},
             "search_volume_trend": search_volume_trend,
-            "market_return_rate": (
-                (demand_trend.get("data", {}) or {}).get("returnRatio") / 100
-                if isinstance(demand_trend.get("data"), dict) and demand_trend.get("data", {}).get("returnRatio") is not None
-                else None),
+            "market_return_rate": mk["return_rate"],
             "top_competitors": top_competitors,
+            "data_source": "sellersprite-v2",
             "pre_assessment": assessment,
             "profit_inputs": profit_inputs,
         }
@@ -2069,8 +1865,8 @@ async def analyze_asin(req: AnalyzeAsinRequest, user: dict = Depends(require_aut
 
 
 # ---------------------------------------------------------------------------
-# TRENDLER & FIRSATLAR — aba_research_weekly/monthly (gerçek MCP verisiyle
-# doğrulandı) üzerine kurulu keşif endpoint'i
+# TRENDLER & FIRSATLAR — SellerSprite v2 keyword_aba_list (v1 aba_research_weekly/monthly; gerçek MCP
+# verisiyle doğrulandı) üzerine kurulu keşif endpoint'i
 # ---------------------------------------------------------------------------
 SEARCH_MODEL_LABELS = {
     1: "Popüler Pazar", 2: "Anormal Hareketli", 3: "Sürekli Büyüyen",
@@ -2082,7 +1878,7 @@ class TrendingRequest(BaseModel):
     marketplace: str = Field("US", pattern=r"^[A-Z]{2}$")
     search_model: int = 4  # varsayılan: hızlı yükselen (Breakout Nişler)
     # weekly/monthly = SellerSprite'ın haftalık/aylık listesi; 3m/6m/9m/12m/36m = aylık listeden aday havuzu,
-    # her keyword'ün GERÇEK aylık arama hacmi geçmişiyle (aba_research_trend) N aylık hacim değişimine göre sıralanır.
+    # her keyword'ün GERÇEK aylık arama hacmi geçmişiyle (keyword_aba_trend) N aylık hacim değişimine göre sıralanır.
     granularity: str = Field("weekly", pattern=r"^(weekly|monthly|3m|6m|9m|12m|36m)$")
     # Kategori: SellerSprite'ın döndürdüğü GÖRÜNEN ad (ör. "Toys & Games"). US'te doğrulanmış takma adla
     # SellerSprite'a gider; diğer pazarlarda taranan sayfalarda panel süzer (bkz. trends.py).
@@ -2108,6 +1904,11 @@ TREND_FILTER_KEYS = ("min_searches", "max_searches", "min_purchases", "min_purch
 
 
 def _trend_row(it: dict) -> dict:
+    """keyword_aba_list (v2) satırı → panel kartı. v2'de YOK: top3Brands, bid (sonradan keyword_batch_info ile
+    doldurulur — `_attach_bids`), w4/w12RankGrowthRate (None → panelde "n/a")."""
+    top3 = [a for a in (it.get("top3Asins") or it.get("top3AsinDtoList") or []) if isinstance(a, dict)]
+    clicks = [a.get("clickShare", a.get("clickRate")) for a in top3]
+    clicks = [c for c in clicks if isinstance(c, (int, float))]
     return {
         "keyword": it.get("keyword"),
         "departments": [d for d in (it.get("departments") or []) if d],
@@ -2120,15 +1921,17 @@ def _trend_row(it: dict) -> dict:
         "purchase_rate": it.get("purchaseRate"),
         "clicks": it.get("clicks"),
         "impressions": it.get("impressions"),
-        # İlk 3 ASIN'in tıklama / dönüşüm payı toplamı (0-1; top3AsinDtoList toplamıyla doğrulandı)
-        "click_share": it.get("clickShareRate"),
+        # İlk 3 ASIN'in tıklama / dönüşüm payı toplamı (0-1). v2'de clickShareRate yok → top3Asins.clickShare
+        # toplamı (v1'de clickShareRate = top3 clickRate toplamıydı, doğrulandı); cvsShareRate = conversionShare toplamı.
+        "click_share": it.get("clickShareRate") if it.get("clickShareRate") is not None else (round(sum(clicks), 4) if clicks else None),
         "conversion_share": it.get("cvsShareRate"),
         "bid": it.get("bid"), "bid_min": it.get("bidMin"), "bid_max": it.get("bidMax"),
         "top3_brands": [b for b in (it.get("top3Brands") or []) if b],
         "top3_asins": [{
             "asin": a.get("asin"), "image_url": a.get("imageUrl"),
-            "click_rate": a.get("clickRate"), "conversion_rate": a.get("conversionRate"),
-        } for a in (it.get("top3AsinDtoList") or [])],
+            "click_rate": a.get("clickShare", a.get("clickRate")),
+            "conversion_rate": a.get("conversionShare", a.get("conversionRate")),
+        } for a in top3],
     }
 
 
@@ -2140,9 +1943,10 @@ def _mcp_cache_key(tool: str, args: dict) -> str:
     return tool + ":" + hashlib.sha256(json.dumps(args, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
-async def _cached_tool(tool: str, args: dict, wrap: bool, force: bool, stats: dict) -> dict:
+async def _cached_tool(tool: str, args: dict, force: bool, stats: dict) -> dict:
     """MCP çağrısı 72 saatlik ham yanıt önbelleğiyle (paylaşımlı). force=True her zaman canlı çeker ve önbelleği
-    yeniler. Yalnızca başarılı yanıt saklanır (hata/kota yanıtı önbelleğe girmez). stats: live / cached / oldest."""
+    yeniler. Yalnızca başarılı yanıt saklanır (v2 hata verirse SellerSpriteError yükselir, önbelleğe girmez).
+    Anahtar araç adını içerir → v1 kayıtları (aba_research_*) v2 araçlarıyla karışmaz. stats: live / cached / oldest."""
     key = _mcp_cache_key(tool, args)
     if not force:
         hit = await db.mcp_cache_get(key, TREND_CACHE_TTL)
@@ -2151,28 +1955,31 @@ async def _cached_tool(tool: str, args: dict, wrap: bool, force: bool, stats: di
             stats["oldest"] = min(stats.get("oldest") or hit[1], hit[1])
             return hit[0]
     stats["live"] += 1   # hata verse de kota harcanmış olabilir → çağrıdan ÖNCE say
-    raw = await call_tool(tool, args, wrap_in_request=wrap)
-    if isinstance(raw, dict) and raw.get("data") is not None and str(raw.get("code", "OK")).upper() == "OK":
-        await db.mcp_cache_set(key, raw)
+    raw = await call_tool(tool, args)
+    if isinstance(raw, dict):
+        await db.mcp_cache_set(key, {k: v for k, v in raw.items() if k != "billing"})
     return raw
 
 
 async def _attach_volume_history(rows: list[dict], marketplace: str, period_months: int | None,
                                  force: bool = False, stats: dict | None = None) -> int:
     """Her satıra keyword'ün aylık arama hacmi geçmişini (`volume_history`) ve dönem modunda `period_change`'i
-    ekler. aba_research_trend DÜZ parametre ister (wrap_in_request=False — gerçek çağrıyla doğrulandı). Bir
-    keyword'ün çağrısı başarısız olursa yalnızca o kartın grafiği boş kalır; tarama düşmez. Çağrı sayısını döner."""
+    ekler. v2 keyword_aba_trend (abaSearchVolume, MONTH, ~40 aylık sabit ay-başı aralık — 3 yıl karşılaştırması
+    için; aralık verilmezse yalnızca 1 yıl döner). Bir keyword'ün çağrısı başarısız olursa yalnızca o kartın grafiği
+    boş kalır (ör. uzun kuyruk keyword'ün ABA geçmişi yok); tarama düşmez. Çağrı sayısını döner."""
     sem = asyncio.Semaphore(trends.HISTORY_CONCURRENCY)
+    rng = ss_v2.aba_history_range()
 
     async def one(row):
         try:
             async with sem:
-                raw = await _cached_tool("aba_research_trend", {
-                    "keyword": (row["keyword"] or "").lower(), "marketplace": marketplace, "timeGranularity": "M",
-                }, False, force, stats if stats is not None else {"live": 0, "cached": 0})
+                raw = await _cached_tool("keyword_aba_trend", {
+                    "keyword": (row["keyword"] or "").lower(), "marketplace": marketplace, "granularity": "MONTH",
+                    "metrics": ["abaSearchVolume"], "dateRange": rng,
+                }, force, stats if stats is not None else {"live": 0, "cached": 0})
             row["volume_history"] = trends.parse_history(raw)
         except Exception as e:
-            print(f"[trends] aba_research_trend hatası ({row.get('keyword')}): {e}", flush=True)
+            print(f"[trends] keyword_aba_trend hatası ({row.get('keyword')}): {e}", flush=True)
             row["volume_history"] = []
         row["period_change"] = trends.period_change(row["volume_history"], period_months) if period_months else None
 
@@ -2180,23 +1987,59 @@ async def _attach_volume_history(rows: list[dict], marketplace: str, period_mont
     return len(rows)
 
 
+async def _attach_bids(rows: list[dict], marketplace: str, force: bool, stats: dict) -> int:
+    """v2 keyword_aba_list PPC teklifi döndürmüyor → kart teklifleri keyword_batch_info'dan (≤20 kelime/çağrı,
+    72 saat önbellek). Hata verirse teklifler boş kalır. Çağrı sayısını döner."""
+    kws = [r["keyword"] for r in rows if r.get("keyword")]
+    calls = 0
+    for i in range(0, len(kws), 20):
+        chunk = kws[i:i + 20]
+        try:
+            calls += 1
+            raw = await _cached_tool("keyword_batch_info", {"marketplace": marketplace, "keywords": chunk},
+                                     force, stats)
+        except Exception as e:
+            print(f"[trends] keyword_batch_info hatası: {e}", flush=True)
+            continue
+        by_kw = {(it.get("keyword") or "").lower(): it for it in raw.get("items") or [] if isinstance(it, dict)}
+        for r in rows:
+            it = by_kw.get((r.get("keyword") or "").lower())
+            if it and r.get("bid") is None:
+                r["bid"], r["bid_min"], r["bid_max"] = it.get("bid"), it.get("bidMin"), it.get("bidMax")
+    return calls
+
+
+def _kw_terms(v: str | None) -> list[str]:
+    """"lamp, desk lamp" → ["lamp", "desk lamp"] (virgülle birden fazla; v2 en fazla 20)."""
+    out = []
+    for p in (v or "").split(","):
+        p = " ".join(p.split())
+        if p and p.lower() not in {x.lower() for x in out}:
+            out.append(p)
+    return out[:20]
+
+
 @app.post("/api/discovery/trending")
 async def discovery_trending(req: TrendingRequest, user: dict = Depends(require_auth)):
     """
-    Trendler & Fırsatlar sayfası için: aba_research_weekly/monthly'den
-    yükselen/anormal/potansiyel keyword'leri çeker. Gerçek MCP çağrısıyla
-    doğrulanmış alan adları kullanılıyor — DÜRÜSTLÜK NOTU: Google Trends'i
-    (mcp__Seller_Sprite__google_trend) ya da sosyal medya/TikTok viral
-    katsayısını burada KULLANMIYORUZ — bu ikincisi için gerçek bir MCP
-    kaynağı bulunamadı (Stitch tasarımındaki "Viral Dönüşüm Katsayısı"
-    kartının backend karşılığı yok, eklenmemeli).
+    Trendler & Fırsatlar sayfası için: SellerSprite v2 keyword_aba_list (dateType WEEK|MONTH; v1
+    aba_research_weekly/monthly) yükselen/anormal/potansiyel keyword'leri çeker. DÜRÜSTLÜK NOTU: Google Trends'i
+    ya da sosyal medya/TikTok viral katsayısını burada KULLANMIYORUZ — ikincisi için gerçek bir MCP kaynağı yok
+    (Stitch tasarımındaki "Viral Dönüşüm Katsayısı" kartının backend karşılığı yok, eklenmemeli).
+
+    v2 FARKI: keyword_aba_list bir ÇAPA ister (keyword / includeKeywords / asins; yoksa QUERY_ANCHOR_REQUIRED) →
+    "İçermeli" kelimesi ZORUNLU (422). Virgülle birden fazla kelime: herhangi birini içeren (OR).
 
     Owner'ın yasakladığı kategorilerdeki keyword'ler SUNUCUDA atılır (herhangi bir kategorisi yasaklıysa).
     Yasak ve sayısal filtreler sonrası sonuç azalırsa sonraki sayfa çekilir (en fazla trends.MAX_SCAN_PAGES).
     """
     if req.search_model not in SEARCH_MODEL_LABELS:
         raise HTTPException(400, f"search_model 1-6 arası olmalı: {SEARCH_MODEL_LABELS}")
-    tool = "aba_research_weekly" if req.granularity == "weekly" else "aba_research_monthly"
+    include = _kw_terms(req.include_keywords)
+    if not include:
+        raise HTTPException(422, "SellerSprite v2'de Trend taraması için en az bir kelime gerekiyor: "
+                                 "\"İçermeli (kelime)\" alanına bir ya da virgülle birkaç kelime yazın (ör. lamp).")
+    date_type = "WEEK" if req.granularity == "weekly" else "MONTH"
     period_months = trends.PERIOD_MONTHS[req.granularity]
     # Dönem modunda sonuç sayısından fazla aday toplanır; hacim değişimine göre sıralanıp kesilir.
     pool_size = max(req.size, min(2 * req.size, trends.PERIOD_POOL_MAX)) if period_months else req.size
@@ -2218,31 +2061,35 @@ async def discovery_trending(req: TrendingRequest, user: dict = Depends(require_
     if req.min_searches is not None and req.max_searches is not None and req.min_searches > req.max_searches:
         raise HTTPException(422, "Min. arama hacmi, maks. arama hacminden büyük olamaz")
     filters = {k: getattr(req, k) for k in TREND_FILTER_KEYS if getattr(req, k) is not None}
+    # Teklif (bid) v2 listesinde yok; sonuçlara keyword_batch_info'dan eklenir → teklif filtresi EN SONDA
+    scan_filters = {k: v for k, v in filters.items() if k != "max_bid"}
+    # Teklif filtresi varsa daha geniş aday havuzu toplanır (teklif sonradan gelir), filtreden sonra kesilir.
+    scan_pool = max(pool_size, min(trends.PERIOD_POOL_MAX, 2 * pool_size)) if "max_bid" in filters else pool_size
 
-    base = {"marketplace": req.marketplace, "searchModel": req.search_model, "size": trends.PAGE_SIZE,
-            "order": {"field": "searches_growth", "desc": True}}
-    if alias:
-        base["departments"] = [alias]
-    for src, dst in (("include_keywords", "includeKeywords"), ("exclude_keywords", "excludeKeywords")):
-        v = (getattr(req, src) or "").strip()
-        if v:
-            base[dst] = v
+    base = {"marketplace": req.marketplace, "searchModel": req.search_model, "dateType": date_type,
+            "includeKeywords": include, "excludeKeywords": _kw_terms(req.exclude_keywords) or None,
+            "departments": [alias] if alias else None}
+    base = {k: v for k, v in base.items() if v is not None}
 
     results, seen = [], set()
     scanned = hidden_banned = filtered_out = pages = 0
-    total = None
     dept_counts: dict[str, int] = {}
     stats = {"live": 0, "cached": 0, "oldest": None}
-    for page in range(1, trends.MAX_SCAN_PAGES + 1):
-        raw = await _cached_tool(tool, {**base, "page": page}, True, req.force_refresh, stats)
+    for page in range(trends.MAX_SCAN_PAGES):
+        try:
+            raw = await _cached_tool("keyword_aba_list", {
+                **base, "page": {"cursor": page * trends.PAGE_SIZE, "size": trends.PAGE_SIZE}}, req.force_refresh, stats)
+        except SellerSpriteError as e:
+            if page == 0:
+                raise HTTPException(502, f"SellerSprite MCP hatası: {e}")
+            break   # sonraki sayfa hatası: elde olanla devam
         if not isinstance(raw, dict):   # beklenmeyen yanıt (liste/metin) taramayı 500'le düşürmesin
             raw = {}
-        data = raw.get("data") if isinstance(raw.get("data"), dict) else {}
-        items = data.get("items") or []
+        items = raw.get("items") or []
         pages += 1
-        if total is None:
-            total = data.get("total")
         for it in items:
+            if not isinstance(it, dict):
+                continue
             row = _trend_row(it)
             key = (row["keyword"] or "").lower()
             if not key or key in seen:
@@ -2257,14 +2104,20 @@ async def discovery_trending(req: TrendingRequest, user: dict = Depends(require_
             if category and not alias and not trends.in_category(row["departments"], category):
                 filtered_out += 1
                 continue
-            if not trends.passes_filters(row, filters):
+            if not trends.passes_filters(row, scan_filters):
                 filtered_out += 1
                 continue
-            if len(results) < pool_size:
+            if len(results) < scan_pool:
                 results.append(row)
-        if len(results) >= pool_size or not items or not data.get("hasNextPage", True):
+        if len(results) >= scan_pool or not items or not (raw.get("page") or {}).get("hasMore", False):
             break
 
+    bid_calls = await _attach_bids(results, req.marketplace, req.force_refresh, stats)
+    if "max_bid" in filters:
+        before = len(results)
+        results = [r for r in results if trends.passes_filters(r, {"max_bid": filters["max_bid"]})]
+        filtered_out += before - len(results)
+        results = results[:pool_size]
     history_calls = await _attach_volume_history(results, req.marketplace, period_months, req.force_refresh, stats)
     if period_months:
         # Hacim değişimi en yüksek olan önde; değeri hesaplanamayan (geçmiş eksik) sonda
@@ -2277,12 +2130,12 @@ async def discovery_trending(req: TrendingRequest, user: dict = Depends(require_
         "search_model_label": SEARCH_MODEL_LABELS[req.search_model],
         "granularity": req.granularity,
         "period_months": period_months,
-        "total": total,  # SellerSprite'ın eşleşme sayısı (yasak/panel filtreleri ÖNCESİ)
+        "total": None,  # v2 eşleşme sayısı döndürmüyor
         "category": category,
         "category_mode": None if not category else ("sellersprite" if alias else "panel"),
         "scan": {"pages": pages, "scanned": scanned, "hidden_banned": hidden_banned,
                  "filtered_out": filtered_out, "max_pages": trends.MAX_SCAN_PAGES,
-                 "history_calls": history_calls, "pool": pool_size,
+                 "history_calls": history_calls, "bid_calls": bid_calls, "pool": pool_size,
                  # Gerçekten yapılan MCP çağrısı / önbellekten gelen yanıt sayısı (72 saat kuralı)
                  "mcp_calls": stats["live"], "cached_calls": stats["cached"]},
         "source": "cache" if stats["cached"] and not stats["live"] else ("mixed" if stats["cached"] else "live"),
